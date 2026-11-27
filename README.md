@@ -28,15 +28,16 @@ Training, same weights, data and optimizer on both, 5 steps after a warm-up. Mac
 
 | Model | CPU ms/step | GPU ms/step | Speedup | Ops that fall back to the CPU |
 |---|---|---|---|---|
-| AlexNet, batch 16, 224x224 | 519 | 128 | **4.1x** | none |
-| ResNet-18, batch 32, 64x64 | 488 | 101 | **4.9x** | none |
-| PlainCNN (conv-BN-ReLU), batch 128 | 87 | 32 | **2.8x** | none |
-| SeparableCNN (depthwise), batch 128 | 62 | 22 | **2.9x** | none |
-| MobileNetV3-Small style, batch 32 | 71 | 29 | **2.5x** | none |
-| ViT (small), batch 32 | 77 | 65 | **1.2x** | none |
-| GPT (small), batch 16 x 64 tokens | 44 | 36-45 | 1.0-1.3x | none |
+| AlexNet, batch 16, 224x224 | 504 | 127 | **4.0x** | none |
+| ResNet-18, batch 32, 64x64 | 456 | 104 | **4.4x** | none |
+| PlainCNN (conv-BN-ReLU), batch 128 | 84 | 30 | **2.8x** | none |
+| SeparableCNN (depthwise), batch 128 | 64 | 16 | **4.0x** | none |
+| MobileNetV3-Small style, batch 32 | 59 | 30 | **2.0x** | none |
+| ViT (small), batch 32 | 81 | 62 | **1.3x** | none |
+| GPT (small), batch 16 x 64 tokens | 50 | 32 | **1.5x** | none |
+| GPT-2 124M (nanoGPT), batch 4 x 128 tokens, AdamW | 2147 | 668 | **3.2x** | none |
 
-Convnets are where this backend is strongest. Small transformers now run entirely on the GPU and edge past the CPU; their time goes to many small elementwise kernels, which graph replay (`docs/roadmap.md`) should cut.
+Convnets are where this backend is strongest. Small transformers run entirely on the GPU and edge past the CPU; their time goes to many small elementwise kernels, which graph replay (`docs/roadmap.md`) should cut. At GPT-2 size the matmuls dominate and the gap opens up: nanoGPT's GPT-2 124M trains 3.2x faster than the CPU (inference 2.2x), with `generate()`, gradient clipping, GradScaler and `torch.compile` all on the GPU. CPU times vary by about 10% between runs. The GPT-2 row is measured separately (from-pretrained weights, 5 steps after a warm-up); the others come from `tools/acceptance.py`.
 
 The animations play back real measured step times (`notes/scripts/record_training.py` records them, `tools/make_animation.py` draws them, and `uv run --with playwright tools/make_video.py` renders MP4s for sharing in `docs/`): AlexNet at the top, ResNet-18 and MobileNetV3 here.
 
