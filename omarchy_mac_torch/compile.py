@@ -351,3 +351,32 @@ def _compile(gm, example_inputs):
 
 backend = aot_autograd(fw_compiler=_compile, bw_compiler=_compile, inference_compiler=_compile)
 register_backend(name=DEVICE)(backend)
+
+
+# Plain torch.compile(model) uses Inductor, which has no code generator for this device (it fails with "no scheduling
+# registered for device"). Graphs whose tensors live on this device go to the backend above instead, so code written
+# for CUDA (nanoGPT's train.py, compile = True) works unchanged; Inductor's mode / options don't apply to it.
+def _on_device(gm, inputs):
+    def dev(t):
+        return isinstance(t, torch.Tensor) and t.device.type == DEVICE
+    if any(dev(t) for t in inputs):
+        return True
+    try:
+        return any(dev(t) for t in gm.parameters()) or any(dev(t) for t in gm.buffers())
+    except Exception:
+        return False
+
+
+_inductor_wrapper = getattr(torch, "_TorchCompileInductorWrapper", None)
+if _inductor_wrapper is not None and not getattr(_inductor_wrapper, "_omt_patched", False):
+    _inductor_call = _inductor_wrapper.__call__
+
+    def _call(self, model_, inputs_):
+        if _on_device(model_, inputs_):
+            if _DEBUG:
+                print("[omarchy-mac-torch compile] torch.compile with Inductor on this device: using the omarchy_mac_torch backend")
+            return backend(model_, inputs_)
+        return _inductor_call(self, model_, inputs_)
+
+    _inductor_wrapper.__call__ = _call
+    _inductor_wrapper._omt_patched = True

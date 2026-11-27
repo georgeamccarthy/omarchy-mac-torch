@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+nanoGPT (`model.py`, `train.py`'s loop and `sample.py`) now runs with no CPU fallbacks: training with the default
+`bias=False` LayerNorm, gradient clipping and `compile = True`, and `generate()` with top-k sampling.
+
+Added:
+- layer norm with only a weight or only a bias, forward and backward (nanoGPT's `bias=False` LayerNorm).
+- `linalg_vector_norm` (orders 1, 2, inf, -inf and any p > 0) and `amax` / `amin`, so `clip_grad_norm_` stays on the
+  GPU; `max` / `min` (full, and along a dim with indices).
+- advanced indexing with 1 to 4 integer index tensors on any dims, with broadcasting and PyTorch's result layout
+  (`x[:, [-1], :]` in nanoGPT's inference forward, `x[torch.arange(n), targets]`).
+- `topk` (radix select + bitonic sort, k up to 1024; ties resolve to the lower index) and `multinomial` (with or
+  without replacement, up to 64 samples without).
+- GradScaler: `_amp_foreach_non_finite_check_and_unscale_`, `_amp_update_scale_`, grad scaling in fused SGD / Adam /
+  AdamW (read from the device, so a step never waits), AMSGrad in fused Adam / AdamW, float32 <-> float64 casts and
+  an exact float64 reciprocal.
+- `pin_memory()` / `is_pinned()`.
+- plain `torch.compile(model)` (Inductor) on this device uses the `omarchy_mac_torch` backend instead of failing.
+
 ## 0.2.0
 
 A restructure for reliability. Measured on an M1 Pro: AlexNet training 167 -> 160 ms/step (3.1x the CPU), ResNet-18

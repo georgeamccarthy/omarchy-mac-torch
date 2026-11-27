@@ -41,18 +41,20 @@ static Split split_dims(const Tensor& x_, IntArrayRef dims_in, bool keepdim) {
   return s;
 }
 
-static void launch_reduce(const Tensor& x, int64_t outer, int64_t red, int64_t inner, const Tensor& out, float scale) {
+// mode: 0 sum (times scale), 1 max, 2 min
+static void launch_reduce(const Tensor& x, int64_t outer, int64_t red, int64_t inner, const Tensor& out, float scale,
+                          uint32_t mode = 0) {
   int64_t outs = outer * inner;
   if (outs < 128 && red >= 16384) {  // too few outputs to fill the GPU: split each reduction over K workgroups
     int64_t K = std::min<int64_t>(256, cdiv(red, 4096)), chunk = cdiv(red, K);
     Tensor part = empty_dev({outs * K}, at::kFloat);
     uint32_t gx, gy;
     grid(outs * K, 1, gx, gy);
-    launch("reduce_part", {bind(x), bind(part), bind_buf(uniform({u(outer), u(red), u(inner), u(x.storage_offset()), u(chunk), u(K), 0, 0}))}, gx, gy);
-    launch_reduce(part, outs, K, 1, out, scale);
+    launch("reduce_part", {bind(x), bind(part), bind_buf(uniform({u(outer), u(red), u(inner), u(x.storage_offset()), u(chunk), u(K), mode, 0}))}, gx, gy);
+    launch_reduce(part, outs, K, 1, out, scale, mode);
     return;
   }
-  Buf* ub = uniform({u(outer), u(red), u(inner), u(x.storage_offset()), u(out.storage_offset()), fbits(scale), 0, 0});
+  Buf* ub = uniform({u(outer), u(red), u(inner), u(x.storage_offset()), u(out.storage_offset()), fbits(scale), mode, 0});
   uint32_t gx, gy;
   if (red >= 64 || outs < 4096) {  // one workgroup per output, tree reduction
     grid(outs, 1, gx, gy);
@@ -63,13 +65,49 @@ static void launch_reduce(const Tensor& x, int64_t outer, int64_t red, int64_t i
   }
 }
 
-static Tensor reduce_dims(const Tensor& x, IntArrayRef dims, bool keepdim, bool mean, std::optional<at::ScalarType> dt) {
+static Tensor reduce_dims(const Tensor& x, IntArrayRef dims, bool keepdim, bool mean, std::optional<at::ScalarType> dt,
+                          uint32_t mode = 0) {
   NEED(f32(x) && (!dt || *dt == at::kFloat), "float32 reductions");
   Split s = split_dims(x, dims, keepdim);
   Tensor out = empty_dev(s.out_shape, at::kFloat);
   if (out.numel() == 0) return out;
+  NEED(s.red > 0 || mode == 0, "max/min of an empty dimension");  // PyTorch raises; let the CPU say so
   if (s.red == 0) { fill_dev(out, mean ? NAN : 0.f); return out; }
-  launch_reduce(s.x, s.outer, s.red, s.inner, out, mean ? 1.f / (float)s.red : 1.f);
+  launch_reduce(s.x, s.outer, s.red, s.inner, out, mean ? 1.f / (float)s.red : 1.f, mode);
+  return out;
+}
+
+// ---- amax / amin, and vector norms (clip_grad_norm_) built from the reductions ----
+static Tensor amax_(const Tensor& x, IntArrayRef dim, bool keepdim) { return reduce_dims(x, dim, keepdim, false, std::nullopt, 1); }
+static Tensor amin_(const Tensor& x, IntArrayRef dim, bool keepdim) { return reduce_dims(x, dim, keepdim, false, std::nullopt, 2); }
+
+static Tensor vector_norm_(const Tensor& x, const Scalar& ord_, at::OptionalIntArrayRef dim, bool keepdim,
+                           std::optional<at::ScalarType> dt) {
+  NEED(f32(x) && (!dt || *dt == at::kFloat), "float32 vector norm");
+  double ord = ord_.toDouble();
+  IntArrayRef d = dim.value_or(IntArrayRef{});
+  if (x.numel() == 0 && std::isinf(ord)) NEED(false, "inf-norm of an empty tensor");  // PyTorch raises (or returns 0)
+  Tensor a = ew_new(ew::ABS, &x, nullptr);
+  if (std::isinf(ord)) return reduce_dims(a, d, keepdim, false, std::nullopt, ord > 0 ? 1 : 2);
+  if (ord == 1) return reduce_dims(a, d, keepdim, false, std::nullopt);
+  if (ord == 2) {
+    Tensor sq = ew_new(ew::SQUARE, &x, nullptr);
+    Tensor s = reduce_dims(sq, d, keepdim, false, std::nullopt);
+    ew_into(ew::SQRT, &s, nullptr, s);
+    return s;
+  }
+  NEED(ord > 0, "vector norm with ord <= 0");  // ord 0 counts non-zeros; negative orders need special zero handling
+  Tensor p = ew_new(ew::POW, &a, nullptr, (float)ord);
+  Tensor s = reduce_dims(p, d, keepdim, false, std::nullopt);
+  ew_into(ew::POW, &s, nullptr, s, (float)(1.0 / ord));
+  return s;
+}
+static Tensor& vector_norm_out_(const Tensor& x, const Scalar& ord, at::OptionalIntArrayRef dim, bool keepdim,
+                                std::optional<at::ScalarType> dt, Tensor& out) {
+  NEED(f32(out), "float32 out");
+  Tensor r = vector_norm_(x, ord, dim, keepdim, dt);
+  at::native::resize_output(out, r.sizes());
+  copy_dev(r, out);
   return out;
 }
 
@@ -115,6 +153,57 @@ static Tensor arg_impl(const Tensor& x_, std::optional<int64_t> dim, bool keepdi
 }
 static Tensor argmax_(const Tensor& x, std::optional<int64_t> dim, bool keepdim) { return arg_impl(x, dim, keepdim, 0); }
 static Tensor argmin_(const Tensor& x, std::optional<int64_t> dim, bool keepdim) { return arg_impl(x, dim, keepdim, 1); }
+
+// ---- max / min: full reductions, and along a dim with indices (argmax/argmin: first index, NaN wins) ----
+static Tensor max_full(const Tensor& x) { NEED(x.numel() > 0, "max of an empty tensor"); return reduce_dims(x, {}, false, false, std::nullopt, 1); }
+static Tensor min_full(const Tensor& x) { NEED(x.numel() > 0, "min of an empty tensor"); return reduce_dims(x, {}, false, false, std::nullopt, 2); }
+static std::tuple<Tensor, Tensor> max_dim_(const Tensor& x, int64_t dim, bool keepdim) {
+  NEED(f32(x) && x.numel() > 0, "float32 max along a dim");
+  int64_t d = c10::maybe_wrap_dim(dim, std::max<int64_t>(x.dim(), 1));
+  return {reduce_dims(x, x.dim() ? IntArrayRef{d} : IntArrayRef{}, keepdim, false, std::nullopt, 1), arg_impl(x, dim, keepdim, 0)};
+}
+static std::tuple<Tensor, Tensor> min_dim_(const Tensor& x, int64_t dim, bool keepdim) {
+  NEED(f32(x) && x.numel() > 0, "float32 min along a dim");
+  int64_t d = c10::maybe_wrap_dim(dim, std::max<int64_t>(x.dim(), 1));
+  return {reduce_dims(x, x.dim() ? IntArrayRef{d} : IntArrayRef{}, keepdim, false, std::nullopt, 2), arg_impl(x, dim, keepdim, 1)};
+}
+
+// ---- topk (radix select + bitonic sort, one workgroup per row; see kernels/topk.wgsl) ----
+static std::tuple<Tensor, Tensor> topk_(const Tensor& x_, int64_t k, int64_t dim, bool largest, bool sorted) {
+  NEED(f32(x_), "float32 topk");
+  Tensor x0 = x_.dim() == 0 ? x_.unsqueeze(0) : x_;
+  int64_t d = c10::maybe_wrap_dim(dim, x0.dim());
+  int64_t N = x0.size(d);
+  TORCH_CHECK(k >= 0 && k <= N, "selected index k out of range");
+  NEED(k <= 1024, "topk with k > 1024");
+  Tensor xt = contig(x0.movedim(d, -1));
+  std::vector<int64_t> oshape = xt.sizes().vec();
+  oshape.back() = k;
+  Tensor vals = empty_dev(oshape, at::kFloat), inds = empty_dev(oshape, at::kLong);
+  int64_t R = N ? xt.numel() / N : 0;
+  if (k > 0 && R > 0) {
+    int64_t kp = 1;
+    while (kp < k) kp *= 2;
+    kp = std::max<int64_t>(kp, 2);
+    uint32_t gx, gy;
+    grid(R, 1, gx, gy);
+    launch("topk", {bind(xt), bind(vals), bind(inds),
+                    bind_buf(uniform({u(R), u(N), u(k), u(kp), u(xt.storage_offset()), largest ? 1u : 0u, 0, 0}))}, gx, gy);
+  }
+  (void)sorted;  // results always come out sorted, which unsorted callers also accept
+  if (x_.dim() == 0) return {vals.squeeze(0), inds.squeeze(0)};
+  return {contig(vals.movedim(-1, d)), contig(inds.movedim(-1, d))};
+}
+static std::tuple<Tensor&, Tensor&> topk_out_(const Tensor& x, int64_t k, int64_t dim, bool largest, bool sorted, Tensor& v,
+                                              Tensor& i) {
+  NEED(f32(v) && is_dev(i) && i.scalar_type() == at::kLong, "topk out dtypes");
+  auto [rv, ri] = topk_(x, k, dim, largest, sorted);
+  at::native::resize_output(v, rv.sizes());
+  at::native::resize_output(i, ri.sizes());
+  copy_dev(rv, v);
+  copy_dev(ri, i);
+  return {v, i};
+}
 
 // ---- softmax ----
 
@@ -246,6 +335,16 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   OMT_IMPL(m, mean_dim, mean_dim);
   OMT_IMPL(m, mean, mean_default);
   OMT_IMPL(m, argmax, argmax_);
+  OMT_IMPL(m, amax, amax_);
+  OMT_IMPL(m, topk, topk_);
+  OMT_IMPL(m, max, max_full);
+  OMT_IMPL(m, min, min_full);
+  OMT_IMPL(m, max_dim, max_dim_);
+  OMT_IMPL(m, min_dim, min_dim_);
+  OMT_IMPL(m, topk_values, topk_out_);
+  OMT_IMPL(m, amin, amin_);
+  OMT_IMPL(m, linalg_vector_norm, vector_norm_);
+  OMT_IMPL(m, linalg_vector_norm_out, vector_norm_out_);
   OMT_IMPL(m, argmin, argmin_);
   OMT_IMPL(m, _softmax, softmax_);
   OMT_IMPL(m, _log_softmax, log_softmax_);

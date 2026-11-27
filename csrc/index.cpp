@@ -55,11 +55,79 @@ static Tensor gather0(const Tensor& x_, const Tensor& idx_) {
   return out;
 }
 
+// Advanced indexing with integer index tensors on any dims (x[:, [-1], :], x[rows, cols], ...). The indexed dims are
+// moved to the front and flattened, a flat row index is computed on the GPU (flat_index), and gather0 copies the rows.
+// Result layout follows PyTorch: the broadcast index shape replaces the indexed dims in place when they are adjacent,
+// and goes first otherwise.
 static Tensor index_(const Tensor& x, const c10::List<std::optional<Tensor>>& indices) {
-  NEED(indices.size() == 1, "multi-dim advanced indexing");
-  std::optional<Tensor> i0 = indices[0];
-  NEED(i0 && i0->defined() && (i0->scalar_type() == at::kLong || i0->scalar_type() == at::kInt), "integer index on dim 0");
-  return gather0(x, *i0);
+  NEED(is_dev(x) && (x.element_size() == 4 || x.element_size() == 8), "indexing a 4/8-byte dtype");
+  std::vector<int64_t> dims;
+  std::vector<Tensor> idx;
+  for (size_t d = 0; d < indices.size(); d++) {
+    std::optional<Tensor> t = indices[d];
+    if (!t || !t->defined()) continue;
+    NEED(t->scalar_type() == at::kLong || t->scalar_type() == at::kInt, "integer index tensors (bool masks go to the CPU)");
+    dims.push_back((int64_t)d);
+    idx.push_back(*t);
+  }
+  NEED(!idx.empty() && idx.size() <= 4 && (int64_t)indices.size() <= x.dim(), "1 to 4 index tensors");
+  if (idx.size() == 1 && dims[0] == 0) return gather0(x, idx[0]);
+  bool adjacent = true;
+  for (size_t j = 1; j < dims.size(); j++) adjacent = adjacent && dims[j] == dims[j - 1] + 1;
+  // broadcast the index tensors to one shape
+  std::vector<int64_t> bshape = idx[0].sizes().vec();
+  for (size_t j = 1; j < idx.size(); j++) bshape = at::infer_size(bshape, idx[j].sizes());
+  int64_t n = 1;
+  for (auto v : bshape) n *= v;
+  // x with the indexed dims first, flattened into one
+  std::vector<int64_t> perm(dims.begin(), dims.end()), rest;
+  for (int64_t d = 0; d < x.dim(); d++) if (std::find(dims.begin(), dims.end(), d) == dims.end()) { perm.push_back(d); rest.push_back(x.size(d)); }
+  Tensor xp = contig(x.permute(perm));
+  int64_t rows = 1;
+  for (auto d : dims) { NEED(x.size(d) > 0, "indexing an empty dim"); rows *= x.size(d); }
+  NEED(rows < (int64_t)1 << 31, "index range");
+  std::vector<int64_t> flat_shape{rows};
+  flat_shape.insert(flat_shape.end(), rest.begin(), rest.end());
+  Tensor flat;
+  if (idx.size() == 1) {
+    flat = idx[0].reshape(bshape);
+  } else {
+    flat = empty_dev(bshape, at::kInt);
+    std::vector<uint32_t> w{u(n), u(idx.size()), 0, 0};
+    uint32_t size[4] = {1, 1, 1, 1}, mult[4] = {0, 0, 0, 0}, iw[4] = {1, 1, 1, 1}, off[4] = {0, 0, 0, 0};
+    std::vector<Tensor> keep;
+    std::vector<Binding> bnd;
+    int64_t m = 1;
+    for (int j = (int)idx.size() - 1; j >= 0; j--) { mult[j] = u(m); m *= x.size(dims[j]); }
+    for (size_t j = 0; j < 4; j++) {
+      if (j < idx.size()) {
+        Tensor t = is_dev(idx[j]) ? idx[j] : to_dev(idx[j].contiguous());
+        t = contig(t.expand(bshape));
+        keep.push_back(t);
+        size[j] = u(x.size(dims[j]));
+        iw[j] = t.scalar_type() == at::kLong ? 2 : 1;
+        off[j] = u(t.storage_offset());
+        bnd.push_back(bind(t));
+      } else {
+        bnd.push_back(bind_buf(dummy_buf()));
+      }
+    }
+    for (auto* a : {size, mult, iw, off}) for (int j = 0; j < 4; j++) w.push_back(a[j]);
+    bnd.push_back(bind(flat));
+    bnd.push_back(bind_buf(uniform(w)));
+    uint32_t gx, gy;
+    grid(n, 256, gx, gy);
+    if (n) launch("flat_index", bnd, gx, gy);
+  }
+  Tensor out = gather0(xp.view(flat_shape), flat);  // bshape + rest
+  if (!adjacent || dims[0] == 0) return out;
+  // move the index dims to where the first indexed dim was
+  int64_t nb = (int64_t)bshape.size(), first = dims[0];
+  std::vector<int64_t> op;
+  for (int64_t i = 0; i < first; i++) op.push_back(nb + i);
+  for (int64_t i = 0; i < nb; i++) op.push_back(i);
+  for (int64_t i = first; i < (int64_t)rest.size(); i++) op.push_back(nb + i);
+  return contig(out.permute(op));
 }
 static Tensor index_select_(const Tensor& x, int64_t dim, const Tensor& idx) {
   NEED(at::maybe_wrap_dim(dim, std::max<int64_t>(x.dim(), 1)) == 0 && idx.dim() <= 1, "index_select along dim 0");

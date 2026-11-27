@@ -243,9 +243,37 @@ static int cast_kind(at::ScalarType t) {
     default: return -1;
   }
 }
-// dtype conversion on the GPU (float32, int32, int64, bool, uint8)
+// float32 <-> float64 (kernels/cast64.wgsl, exact rounding with integer arithmetic)
+static bool f64_pair(at::ScalarType a, at::ScalarType b) {
+  return (a == at::kFloat && b == at::kDouble) || (a == at::kDouble && b == at::kFloat);
+}
+static bool can_cast(at::ScalarType a, at::ScalarType b) { return (cast_kind(a) >= 0 && cast_kind(b) >= 0) || f64_pair(a, b); }
+static Tensor cast64(const Tensor& src_, at::ScalarType dt) {
+  Tensor src = contig(src_);
+  Tensor out = empty_dev(src.sizes(), dt);
+  int64_t n = src.numel();
+  if (!n) return out;
+  uint32_t gx, gy;
+  grid(n, 256, gx, gy);
+  launch("cast64", {bind(src), bind(out), bind_buf(uniform({u(n), dt == at::kDouble ? 0u : 1u, u(src.storage_offset()), 0}))}, gx, gy);
+  return out;
+}
+// float64 reciprocal (kernels/recip64.wgsl): exact, so GradScaler's scale.double().reciprocal() stays on the GPU
+static Tensor recip64(const Tensor& a_) {
+  Tensor a = contig(a_);
+  Tensor out = empty_dev(a.sizes(), at::kDouble);
+  int64_t n = a.numel();
+  if (!n) return out;
+  uint32_t gx, gy;
+  grid(n, 256, gx, gy);
+  launch("recip64", {bind(a), bind(out), bind_buf(uniform({u(n), u(a.storage_offset()), 0, 0}))}, gx, gy);
+  return out;
+}
+
+// dtype conversion on the GPU (float32, int32, int64, bool, uint8; float32 <-> float64)
 Tensor cast_dev(const Tensor& src_, at::ScalarType dt) {
   if (src_.scalar_type() == dt) return src_;
+  if (is_dev(src_) && f64_pair(src_.scalar_type(), dt)) return cast64(src_, dt);
   int sk = cast_kind(src_.scalar_type()), dk = cast_kind(dt);
   NEED(is_dev(src_) && sk >= 0 && dk >= 0, "dtype conversion between float32/int32/int64/bool/uint8");
   Tensor src = contig(src_);
@@ -427,7 +455,15 @@ UNARY(tanh_, ew::TANH)
 UNARY(log_, ew::LOG)
 UNARY(abs_, ew::ABS)
 UNARY(rsqrt_, ew::RSQRT)
-UNARY(recip_, ew::RECIP)
+static Tensor recip_(const Tensor& a) {
+  if (is_dev(a) && a.scalar_type() == at::kDouble) return recip64(a);
+  return ew_new(ew::RECIP, &a, nullptr);
+}
+static Tensor& recip__ip(Tensor& a) {
+  if (is_dev(a) && a.scalar_type() == at::kDouble) { copy_dev(recip64(a), a); return a; }
+  ew_into(ew::RECIP, &a, nullptr, a);
+  return a;
+}
 UNARY(sin_, ew::SIN)
 UNARY(cos_, ew::COS)
 
@@ -610,7 +646,7 @@ static Tensor& copy__(Tensor& self, const Tensor& src, bool) {
     return self;
   }
   if (is_dev(src) && src.scalar_type() == self.scalar_type()) copy_dev(src, self);
-  else if (is_dev(src) && cast_kind(src.scalar_type()) >= 0 && cast_kind(self.scalar_type()) >= 0) copy_dev(cast_dev(src, self.scalar_type()), self);
+  else if (is_dev(src) && can_cast(src.scalar_type(), self.scalar_type())) copy_dev(cast_dev(src, self.scalar_type()), self);
   else if (!is_dev(src)) host_copy_into(src, self);
   else host_copy_into(download(src), self);
   return self;
@@ -626,7 +662,7 @@ static Tensor _to_copy_(const Tensor& self, std::optional<at::ScalarType> dtype,
   if (device && device->type() == c10::DeviceType::CPU) return download(self).to(dt);
   Tensor out = empty_dev(self.sizes(), dt);
   if (dt == self.scalar_type()) copy_dev(self, out);
-  else if (cast_kind(dt) >= 0 && cast_kind(self.scalar_type()) >= 0 && !self.is_conj() && !self.is_neg()) return cast_dev(self, dt);
+  else if (can_cast(dt, self.scalar_type()) && !self.is_conj() && !self.is_neg()) return cast_dev(self, dt);
   else host_copy_into(download(self), out);  // other dtype conversions run on the host
   return out;
 }

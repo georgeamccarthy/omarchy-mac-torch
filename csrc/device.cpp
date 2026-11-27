@@ -8,6 +8,7 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 
 #include <cstdlib>
+#include <set>
 
 namespace omt {
 
@@ -176,7 +177,31 @@ static const at::Generator& default_generator() {
   return g;
 }
 
+// "Pinned" host memory (tensor.pin_memory(), DataLoader(pin_memory=True)): uploads to the GPU go through wgpu's queue,
+// which copies from any host memory, so pinning brings no speed-up here; it is ordinary aligned host memory, tracked so
+// is_pinned() answers truthfully and code written for CUDA (nanoGPT's get_batch) runs unchanged.
+struct PinnedAllocator final : c10::Allocator {
+  static std::mutex& mu() { static std::mutex m; return m; }
+  static std::set<const void*>& ptrs() { static std::set<const void*> s; return s; }
+  static void del(void* p) {
+    { std::lock_guard<std::mutex> l(mu()); ptrs().erase(p); }
+    std::free(p);
+  }
+  c10::DataPtr allocate(size_t n) override {
+    void* p = nullptr;
+    if (n) TORCH_CHECK(posix_memalign(&p, 64, n) == 0 && p, "omarchy-mac-torch: out of host memory for pinned allocation");
+    if (p) { std::lock_guard<std::mutex> l(mu()); ptrs().insert(p); }
+    return {p, p, &del, c10::Device(c10::DeviceType::CPU)};
+  }
+  void copy_data(void* dst, const void* src, std::size_t count) const override { std::memcpy(dst, src, count); }
+  c10::DeleterFnPtr raw_deleter() const override { return &del; }
+  static bool has(const void* p) { std::lock_guard<std::mutex> l(mu()); return ptrs().count(p) > 0; }
+};
+static PinnedAllocator g_pinned;
+
 struct Hooks final : at::PrivateUse1HooksInterface {
+  bool isPinnedPtr(const void* data) const override { return PinnedAllocator::has(data); }
+  c10::Allocator* getPinnedMemoryAllocator() const override { return &g_pinned; }
   bool isBuilt() const override { return true; }
   bool isAvailable() const override { return true; }
   bool hasPrimaryContext(c10::DeviceIndex) const override { return true; }

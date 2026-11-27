@@ -3,6 +3,7 @@
 
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/native/Pool.h>
+#include <ATen/native/Resize.h>
 
 namespace omt {
 
@@ -83,7 +84,7 @@ static std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_(const Tensor& gy_
 
 static std::tuple<Tensor, Tensor, Tensor> layer_norm_(const Tensor& x_, IntArrayRef normalized, const std::optional<Tensor>& w,
                                                       const std::optional<Tensor>& b, double eps) {
-  NEED(f32(x_) && defined(w) == defined(b), "float32 layer norm with both or neither affine parameters");
+  NEED(f32(x_) && (!defined(w) || f32(*w)) && (!defined(b) || f32(*b)), "float32 layer norm");
   Tensor x = base0(x_);
   int64_t D = 1;
   for (auto d : normalized) D *= d;
@@ -92,8 +93,11 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_(const Tensor& x_, IntArray
   std::vector<int64_t> stat_shape(x.sizes().begin(), x.sizes().end() - normalized.size());
   for (size_t i = 0; i < normalized.size(); i++) stat_shape.push_back(1);
   Tensor out = empty_dev(x.sizes(), at::kFloat), mean = empty_dev(stat_shape, at::kFloat), rstd = empty_dev(stat_shape, at::kFloat);
-  bool aff = defined(w);
-  Tensor g = aff ? base0(*w) : x, bt = aff ? base0(*b) : x;
+  // weight without bias (nanoGPT's bias=False LayerNorm) or bias without weight: fill in the identity for the other
+  bool aff = defined(w) || defined(b);
+  Tensor g = defined(w) ? base0(*w) : x, bt = defined(b) ? base0(*b) : x;
+  if (aff && !defined(w)) { g = empty_dev(normalized, at::kFloat); fill_dev(g, 1.f); }
+  if (aff && !defined(b)) { bt = empty_dev(normalized, at::kFloat); fill_dev(bt, 0.f); }
   launch("ln_fwd", {bind(x), bind(g), bind(bt), bind(out), bind(mean), bind(rstd),
                     bind_buf(uniform({u(R), u(D), fbits((float)eps), aff ? 1u : 0u}))}, u(R));
   return {out, mean, rstd};
@@ -102,12 +106,15 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_(const Tensor& gy_
                                                                const Tensor& mean_, const Tensor& rstd_,
                                                                const std::optional<Tensor>& w, const std::optional<Tensor>& b,
                                                                std::array<bool, 3> mask) {
-  NEED(f32(x_) && f32(gy_) && defined(w) == defined(b), "float32 layer norm backward with both or neither affine parameters");
+  NEED(f32(x_) && f32(gy_) && (!defined(w) || f32(*w)), "float32 layer norm backward");
   Tensor gy = base0(gy_), x = base0(x_), mean = base0(mean_), rstd = base0(rstd_);
   int64_t D = 1;
   for (auto d : normalized) D *= d;
+  // over a single element the exact gradients are 0; the CPU returns rounding noise there, so let it answer
+  NEED(D > 1, "layer norm over a single element");
   int64_t R = D ? x.numel() / D : 0;
   NEED(R > 0 && R <= 65535, "layer norm row count");
+  // the input gradient only depends on the weight (a missing weight is all ones); the bias gradient on gy alone
   bool aff = defined(w);
   Tensor g = aff ? base0(*w) : x;
   Tensor dx, dg, db;
@@ -116,18 +123,18 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_(const Tensor& gy_
     dx = empty_dev(x.sizes(), at::kFloat);
     launch("ln_bwd_x", {bind(gy), bind(x), bind(g), bind(mean), bind(rstd), bind(dx), bind_buf(ub)}, u(R));
   }
-  if (aff && (mask[1] || mask[2])) {  // column sums over all rows: elementwise products, then a parallel reduction
+  if ((aff && mask[1]) || (defined(b) && mask[2])) {  // column sums over all rows: products, then a parallel reduction
     Tensor g2 = gy.view({R, D});
-    if (mask[1]) {
+    if (aff && mask[1]) {
       Tensor x2 = x.view({R, D}), m2 = mean.view({R, 1}), r2 = rstd.view({R, 1});
       Tensor t = ew_new(ew::SUB, &x2, &m2);
       ew_into(ew::MUL, &t, &r2, t);
       ew_into(ew::MUL, &t, &g2, t);
       dg = sum_rows(t).view(normalized);
     }
-    if (mask[2]) db = sum_rows(g2).view(normalized);
+    if (defined(b) && mask[2]) db = sum_rows(g2).view(normalized);
   }
-  return {dx, mask[1] ? dg : Tensor(), mask[2] ? db : Tensor()};
+  return {dx, aff && mask[1] ? dg : Tensor(), defined(b) && mask[2] ? db : Tensor()};
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -272,7 +279,37 @@ static Tensor& normal_(Tensor& self, double mean, double std, std::optional<at::
   return self.copy_(h);
 }
 
+// multinomial: uniform draws from the device generator (as for uniform_), the sampling itself on the GPU
+static Tensor multinomial_(const Tensor& p_, int64_t S, bool replacement, std::optional<at::Generator> gen) {
+  NEED(f32(p_) && (p_.dim() == 1 || p_.dim() == 2), "float32 1-D or 2-D multinomial");
+  TORCH_CHECK(S > 0, "cannot sample n_sample <= 0 samples");
+  Tensor p = contig(p_.dim() == 1 ? p_.unsqueeze(0) : p_);
+  int64_t R = p.size(0), N = p.size(1);
+  TORCH_CHECK(replacement || S <= N, "cannot sample n_sample > prob_dist.size(-1) samples without replacement");
+  NEED(replacement || S == 1 || S <= 64, "more than 64 samples without replacement");
+  Tensor out = empty_dev({R, S}, at::kLong);
+  if (R > 0 && N > 0) {
+    at::Generator cpu = at::make_generator<at::CPUGeneratorImpl>(next_seed(gen));
+    Tensor draws = to_dev(at::empty({R, S}, at::kFloat).uniform_(0, 1, cpu));
+    uint32_t gx, gy;
+    grid(R, 1, gx, gy);
+    launch("multinomial", {bind(p), bind(draws), bind(out),
+                           bind_buf(uniform({u(R), u(N), u(S), replacement || S == 1 ? 1u : 0u, u(p.storage_offset()), 0, 0, 0}))},
+           gx, gy);
+  }
+  return p_.dim() == 1 ? out.squeeze(0) : out;
+}
+static Tensor& multinomial_out_(const Tensor& p, int64_t S, bool replacement, std::optional<at::Generator> gen, Tensor& out) {
+  NEED(is_dev(out) && out.scalar_type() == at::kLong, "int64 out");
+  Tensor r = multinomial_(p, S, replacement, gen);
+  at::native::resize_output(out, r.sizes());
+  copy_dev(r, out);
+  return out;
+}
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  OMT_IMPL(m, multinomial, multinomial_);
+  OMT_IMPL(m, multinomial_out, multinomial_out_);
   OMT_IMPL(m, native_batch_norm, batch_norm_);
   OMT_IMPL(m, native_batch_norm_backward, batch_norm_backward_);
   OMT_IMPL(m, native_layer_norm, layer_norm_);
