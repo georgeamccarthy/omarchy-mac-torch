@@ -59,3 +59,13 @@ tried, no effect:
   k-loop trip count to stop unrolling (instruction cache): both within noise. a tile sweep (9 configs) confirmed
   128x128 / 8x8 / bk 32 as the best. matmuls are ~330 of the 465 ms at ~1.3 TFLOP/s (~25% of fp32 peak); next is
   sharing operands through subgroup shuffles (needs wgpu's subgroup feature enabled) instead of threadgroup memory.
+- elementwise kernel: 1-D (coalesced) views skip the per-element integer division (emulated on this GPU), and the
+  outermost dim never divides: big tensors 54 -> 75 GB/s, gelu (6 MB) 365 -> 276 us; GPT-2 465 -> 451 ms/step.
+  small (~1.6 MB) elementwise ops are dominated by a ~30-50 us fixed cost per launch: fewer launches is the lever.
+- fused attention (branch `wip-fused-attention`, PrivateUse1 "overrideable" SDPA + REGISTER_PRIVATEUSE1_DISPATCH of
+  _fused_sdp_choice_stub): correct to 1e-6 but 1.1 + 2.3 + 3.3 ms/layer vs 4.8 for the decomposed math path. Per-key
+  subgroup-shuffle version was worse; 32x32 shared tiles + padding + interleaved accumulators got the forward from
+  1.8 to 1.1 ms. Expected cost is well under 1 ms/layer, so something pathological remains (occupancy at 20-32 KB of
+  shared per workgroup? scratch arrays?). Not on main.
+- subgroups: naga wants no `enable subgroups;` and 1-D workgroups for subgroup_invocation_id (cubecl does the same);
+  subgroupShuffle in a matmul inner loop is 2x slower than shared memory here, constant-lane broadcast +8%.

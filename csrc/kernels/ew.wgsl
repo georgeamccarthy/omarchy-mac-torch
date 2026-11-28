@@ -31,13 +31,17 @@ fn powf(x: f32, p: f32) -> f32 {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let i = gid.x + gid.y * nwg.x * 256u;
   if (i >= e.n) { return; }
-  var r = i; var ia = e.oa; var ib = e.ob; var io = e.oo; var clast = 0u;
-  for (var d = i32(e.nd) - 1; d >= 0; d--) {
-    let q = u32(d) / 4u; let k = u32(d) % 4u;
-    let s = e.sh[q][k];
-    let c = r % s; r = r / s;
-    if (u32(d) == e.nd - 1u) { clast = c; }
-    ia += c * e.sa[q][k]; ib += c * e.sb[q][k]; io += c * e.so[q][k];
+  var r = i; var ia = e.oa; var ib = e.ob; var io = e.oo; var clast = i;
+  if (e.nd == 1u) {   // coalesced to one dim: no integer division (emulated on this GPU)
+    ia += i * e.sa[0][0]; ib += i * e.sb[0][0]; io += i * e.so[0][0];
+  } else {
+    for (var d = i32(e.nd) - 1; d >= 0; d--) {
+      let q = u32(d) / 4u; let k = u32(d) % 4u;
+      var c = r;
+      if (d > 0) { let s = e.sh[q][k]; let rq = r / s; c = r - rq * s; r = rq; }   // outermost dim: the rest
+      if (u32(d) == e.nd - 1u) { clast = c; }
+      ia += c * e.sa[q][k]; ib += c * e.sb[q][k]; io += c * e.so[q][k];
+    }
   }
   if (e.op == 10u) { o[io] = e.sval; return; }                                   // fill (raw word)
   if (e.op == 31u) { o[io] = select(e.sval, e.alpha, (clast & 1u) == 1u); return; }  // fill 64-bit (lo, hi)
