@@ -22,6 +22,10 @@ MODEL_LAYERS = {
                                     ("block", "c", 40, 6, 0), ("block", "c", 48, 6, 0), ("block", "c", 96, 3, 0),
                                     ("head", "c", 576, 3, 0), ("pool", "p", 576, 1, 0), ("fc1", "f", 0, 0, 256),
                                     ("fc2", "f", 0, 0, 10)]),
+    # transformer boxes: kind "t", explicit (thickness, height, depth): token+position embedding, 12 blocks of
+    # attention (thin) + MLP (4x wide, taller), final LayerNorm, then the 50k-vocab LM head
+    "gpt2": ("GPT-2 124M", [("embed", "t", 9, 86, 30)] + [("attn", "t", 5, 52, 30), ("mlp", "t", 9, 74, 30)] * 12
+                           + [("ln_f", "t", 3, 52, 30), ("lm_head", "t", 12, 92, 30)]),
 }
 
 
@@ -34,6 +38,8 @@ def render(model, out=None):
   HOLD = 3.5
   T = max(cpu_t[-1], gpu_t[-1]) + HOLD
   speedup = cpu_t[-1] / gpu_t[-1]
+  shp = data["cpu"]["shape"]
+  sizes = f"nanoGPT, batch {bs} x {shp[0]} tokens · real measured step times" if model == "gpt2" else f"batch {bs}, {shp[-1]}x{shp[-1]}"
   W, H, PW, PH, X0, GAP, BARW = 940, 460, 410, 320, 40, 40, 362
 
   NL = len(LAYERS)
@@ -41,6 +47,7 @@ def render(model, out=None):
   side_in = LAYERS[0][3]
   def dims(l):
       _, k, c, s, u = l
+      if k == "t": return c, s, u
       if k == "f": return 7, 12 + 10 * math.log2(u / 1000 + 1) * 1.6, 9           # thickness, height, depth
       return 4 + math.sqrt(c) * 1.45, 10 + s / side_in * 58, 10 + s / side_in * 58
   raw = [dims(l) for l in LAYERS]
@@ -77,7 +84,7 @@ def render(model, out=None):
               f'keyTimes="{";".join(kt(k) for k in ks)}" dur="{T:.3f}s" repeatCount="indefinite"/>')
 
   def panel(x, title, sub, color, bcolor, ts):
-      total, ips = ts[-1], bs * len(ts) / ts[-1]
+      total, ips = ts[-1], bs * len(ts) / ts[-1] * (data["cpu"]["shape"][0] if model == "gpt2" else 1)
       starts = [0.0] + list(ts[:-1])
       o = [f'<g transform="translate({x},95)">',
            f'<rect width="{PW}" height="{PH}" rx="14" fill="#161b22" stroke="#30363d"/>',
@@ -104,7 +111,7 @@ def render(model, out=None):
       keys = ["0"] + [kt(t) for t in ts] + ["1"]
       o.append(f'<rect x="24" y="258" width="{BARW}" height="16" rx="8" fill="#21262d"/>')
       o.append(f'<rect x="24" y="258" width="0" height="16" rx="8" fill="{color}"><animate attributeName="width" values="{";".join(vals)}" keyTimes="{";".join(keys)}" dur="{T:.3f}s" repeatCount="indefinite"/></rect>')
-      o.append(f'<text x="24" y="306" class="big" fill="{color}" opacity="0">{ips:.0f} images/s{timed(total, T)}</text>')
+      o.append(f'<text x="24" y="306" class="big" fill="{color}" opacity="0">{ips:.0f} {"tokens" if model == "gpt2" else "images"}/s{timed(total, T)}</text>')
       o.append(f'<text x="{PW - 24}" y="306" class="s" text-anchor="end" opacity="0">{total / len(ts) * 1000:.0f} ms per step{timed(total, T)}</text>')
       o.append('</g>')
       return "\n".join(o)
@@ -121,7 +128,7 @@ def render(model, out=None):
   </style>
   <rect width="{W}" height="{H}" rx="18" fill="#0d1117"/>
   <text x="{W / 2}" y="46" class="t" text-anchor="middle">{title_name} training: CPU vs GPU</text>
-  <text x="{W / 2}" y="72" class="s" text-anchor="middle">MacBook Pro 16" (M1 Pro) running Omarchy · batch {bs}, {data["cpu"]["shape"][-1]}x{data["cpu"]["shape"][-1]} · real measured step times · light = forward pass, then backward</text>
+  <text x="{W / 2}" y="72" class="s" text-anchor="middle">MacBook Pro 16" (M1 Pro) running Omarchy · {sizes}{'' if model == "gpt2" else ' · real measured step times · light = forward pass, then backward'}</text>
   {panel(X0, "CPU", "PyTorch default backend, 4 threads", "#8b949e", "#c9d1d9", cpu_t)}
   {panel(X0 + PW + GAP, "GPU", "omarchy-mac-torch (Honeykrisp Vulkan)", "#3fb950", "#a5f0b5", gpu_t)}
   <g opacity="0">

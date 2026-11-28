@@ -18,6 +18,7 @@ Still to do, from the sweep's ranking: `gather`/`scatter`/`scatter_add` along an
 grouped (non-depthwise) and transposed convolutions.
 
 ## 3. Faster GEMMs
+Matmul done for aligned operands (`gemm.mm_vec_source`, 1.27 TFLOP/s on GPT-2's shapes, up from 0.82). Convolutions next.
 Convolutions run at a few hundred GFLOP/s on a GPU that can do several thousand. Options, cheapest first: hoist the
 im2col index math out of the k loop; vec4 loads; larger register tiles; cooperative matrix (Apple's simdgroup
 matrices, `VK_KHR_cooperative_matrix`, patches in Joshua Warren's Mesa fork). ggml-vulkan's matmul shaders are already
@@ -33,6 +34,10 @@ Next: graph capture and replay for compiled graphs (static memory planned at com
 once, like CUDA graphs), and keeping BatchNorm buffer updates inside the graph. Then retire `plans.cpp` and `stacks.py`.
 
 ## 5. fp16 / bf16
+Tried on matmul (M1 Pro): f16 shared tiles with f32 accumulation give nothing, f16 accumulation is 1.5x faster but
+has 1e-2 relative error, and folding f16 partial sums into f32 once per K-tile spills registers and is slower than
+f32. The M1's f16 ALU rate equals its f32 rate, so the only gain would be from smaller tensors (memory traffic), not
+from arithmetic.
 `shader-f16` storage and math as a code-generation option in `gemm.py` and `ew.wgsl` (ONNX Runtime and ggml-vulkan
 have fp16 kernels to borrow). Halves memory traffic, which is most of the elementwise cost.
 

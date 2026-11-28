@@ -35,9 +35,9 @@ Training, same weights, data and optimizer on both, 5 steps after a warm-up. Mac
 | MobileNetV3-Small style, batch 32 | 59 | 30 | **2.0x** | none |
 | ViT (small), batch 32 | 81 | 62 | **1.3x** | none |
 | GPT (small), batch 16 x 64 tokens | 50 | 32 | **1.5x** | none |
-| GPT-2 124M (nanoGPT), batch 4 x 128 tokens, AdamW | 2147 | 668 | **3.2x** | none |
+| GPT-2 124M (nanoGPT), batch 4 x 128 tokens, AdamW | 1495 | 487 | **3.1x** | none |
 
-Convnets are where this backend is strongest. Small transformers run entirely on the GPU and edge past the CPU; their time goes to many small elementwise kernels, which graph replay (`docs/roadmap.md`) should cut. At GPT-2 size the matmuls dominate and the gap opens up: nanoGPT's GPT-2 124M trains 3.2x faster than the CPU (inference 2.2x), with `generate()`, gradient clipping, GradScaler and `torch.compile` all on the GPU. CPU times vary by about 10% between runs. The GPT-2 row is measured separately (from-pretrained weights, 5 steps after a warm-up); the others come from `tools/acceptance.py`.
+Convnets are where this backend is strongest. Small transformers run entirely on the GPU and edge past the CPU; their time goes to many small elementwise kernels, which graph replay (`docs/roadmap.md`) should cut. At GPT-2 size the matmuls dominate and the gap opens up: nanoGPT's GPT-2 124M trains 3.1x faster than the CPU (487 ms/step, down from 641 before the vectorised matmul), with `generate()`, gradient clipping, GradScaler and `torch.compile` all on the GPU. CPU times vary by about 10% between runs. The GPT-2 row is measured separately (`notes/scripts/record_gpt2.py`: 8 steps after a warm-up); the others come from `tools/acceptance.py`.
 
 The animations play back real measured step times (`notes/scripts/record_training.py` records them, `tools/make_animation.py` draws them, and `uv run --with playwright tools/make_video.py` renders MP4s for sharing in `docs/`): AlexNet at the top, ResNet-18 and MobileNetV3 here.
 

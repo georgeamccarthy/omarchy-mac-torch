@@ -5,7 +5,7 @@
 
 namespace omt {
 
-static py::function g_mm_planner;  // (a_k_fast, b_n_fast, tile) -> (kernel, bm, bn)
+static py::function g_mm_planner;
 struct MmKernel { std::string name; int bm, bn; };
 static std::map<std::tuple<bool, bool, int>, MmKernel> g_mm_kernels;
 
@@ -28,7 +28,16 @@ static void mm_into(const Tensor& a3, const Tensor& b3, const Tensor* bias, cons
   int64_t M = a.size(0), K = a.size(1), N = b.size(1);
   const Tensor& bt = bias ? *bias : a;
   int tile = M <= 32 ? 2 : (N <= 32 ? 1 : (M >= 256 && N >= 256 ? 5 : 0));
-  MmKernel kn = mm_kernel(a.stride(1) == 1, b.stride(1) == 1, tile);
+  // vectorised kernel (tile index -1): every load and store is a 16-byte vec4, so offsets, the non-unit
+  // strides and the contiguous dimensions must all be multiples of 4
+  auto m4 = [](int64_t v) { return v % 4 == 0; };
+  bool akf = a.stride(1) == 1, bnf = b.stride(1) == 1;
+  bool vec = M >= 64 && N >= 64 && m4(N) && m4(K) && m4(co) && m4(a.storage_offset()) && m4(b.storage_offset()) &&
+             (akf ? m4(a.stride(0)) : (a.stride(0) == 1 && m4(a.stride(1)) && m4(M))) &&
+             (bnf ? m4(b.stride(0)) : (b.stride(0) == 1 && m4(b.stride(1)))) &&
+             (batch == 1 || (m4(bsa) && m4(bsb)));
+  if (vec) tile = -1;
+  MmKernel kn = mm_kernel(akf, bnf, tile);
   int64_t tiles = cdiv(M, kn.bm) * cdiv(N, kn.bn);
   int64_t slices = std::max<int64_t>(1, std::min<int64_t>(192 / tiles, K / 128));
   int64_t kslice = cdiv(cdiv(K, slices), 16) * 16;

@@ -205,3 +205,96 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 {chr(10).join(epi)}
 }}
 """
+
+
+# ---- vectorised matmul (kind 4 when every operand is 16-byte aligned) ----
+# Global loads and stores are vec4. An operand whose fast dimension is k (A row-major, B = W.t()) is loaded as 4x4
+# blocks and transposed in registers, so the shared tiles are always k-major with m (or n) contiguous and every
+# shared write and read is a whole vec4. Same bindings and uniforms as the scalar kind 4.
+# (bm, bn, tm, tn, bk). Measured on GPT-2's shapes: 128x128 with 8x8 per thread and a 32-deep K-tile is 1.5x the
+# scalar kernel (1.27 vs 0.82 TFLOP/s). Slower: smaller tiles, BK 8/16, double-buffered shared memory (registers
+# spill, -25 to -50%), f16 shared tiles (no gain), f16 accumulation (1.5x faster but 1e-2 error; f32 accumulators
+# folded per K-tile lose the gain)
+MM_VEC_TILE = (128, 128, 8, 8, 32)
+
+
+def mm_vec_source(bm, bn, tm, tn, bk, a_kfast, b_nfast):
+    nt = (bm // tm) * (bn // tn)
+
+    def loader(name, rows, kfast, sh):
+        """rows = BM or BN. kfast: the operand's fast dim is k (4x4 blocks, transposed); else rows (vec4 along rows)."""
+        o, s0, s1, bs = ("p.ao", "p.sa0", "p.sa1", "p.bsa") if name == "a" else ("p.bo", "p.sb1", "p.sb0", "p.bsb")  # b: rows are n
+        lim, r0 = ("p.M", "m0") if name == "a" else ("p.N", "n0")
+        out = []
+        if kfast:   # element (r, k) at o + r*s0 + k   (s1 == 1)
+            nb = bk * rows // 16
+            for it in range(-(-nb // nt)):
+                g = [f"    {{ let e = t + {it * nt}u;"]
+                if (it + 1) * nt > nb: g.append(f"    if (e < {nb}u) {{")
+                g.append(f"      let rb = (e % {rows // 4}u) * 4u; let kb = (e / {rows // 4}u) * 4u; let k = k0 + kb;")
+                for i in range(4):
+                    g.append(f"      var v{i} = vec4<f32>(); {{ let r = {r0} + rb + {i}u; if (r < {lim} && k < kend) {{ v{i} = {name}[({o} + bz * {bs} + r * {s0} + k) / 4u]; }} }}")
+                for c, comp in enumerate("xyzw"):
+                    g.append(f"      {sh}[(kb + {c}u) * {rows // 4}u + rb / 4u] = vec4<f32>(v0.{comp}, v1.{comp}, v2.{comp}, v3.{comp});")
+                if (it + 1) * nt > nb: g.append("    }")
+                g.append("    }")
+                out += g
+        else:       # element (r, k) at o + r + k*s1   (s0 == 1)
+            nv = bk * rows // 4
+            for it in range(-(-nv // nt)):
+                g = [f"    {{ let e = t + {it * nt}u;"]
+                if (it + 1) * nt > nv: g.append(f"    if (e < {nv}u) {{")
+                g.append(f"      let rv = e % {rows // 4}u; let kk = e / {rows // 4}u; let r = {r0} + rv * 4u; let k = k0 + kk;")
+                g.append(f"      var v = vec4<f32>(); if (r < {lim} && k < kend) {{ v = {name}[({o} + bz * {bs} + r + k * {s1}) / 4u]; }}")
+                g.append(f"      {sh}[kk * {rows // 4}u + rv] = v;")
+                if (it + 1) * nt > nv: g.append("    }")
+                g.append("    }")
+                out += g
+        return "\n".join(out)
+
+    acc = [[f"c{i}_{j}" for j in range(tn // 4)] for i in range(tm)]
+    decl = "\n".join(f"  var {c} = vec4<f32>();" for row in acc for c in row)
+    inner = "\n".join(f"      let rb{j} = Bs[bb + {j}u];" for j in range(tn // 4))
+    inner += "\n" + "\n".join(f"      let ra{i} = As[ab + {i}u];" for i in range(tm // 4))
+    inner += "\n" + "\n".join(f"      {acc[i][j]} = fma(vec4<f32>(ra{i // 4}.{'xyzw'[i % 4]}), rb{j}, {acc[i][j]});"
+                              for i in range(tm) for j in range(tn // 4))
+    epi = []
+    for i in range(tm):
+        for j in range(tn // 4):
+            epi.append(f"""  {{ let m = m0 + lid.y * {tm}u + {i}u; let nn = n0 + lid.x * {tn}u + {4 * j}u;
+    if (m < p.M && nn < p.N) {{
+      var r = {acc[i][j]};
+      if (p.slices == 1u) {{
+        if (p.hb == 1u) {{ r += vec4<f32>(bias[p.bio + nn], bias[p.bio + nn + 1u], bias[p.bio + nn + 2u], bias[p.bio + nn + 3u]); }}
+        out[(p.co + (bz * p.M + m) * p.N + nn) / 4u] = r;
+      }} else {{ out[((wg.z * p.M + m) * p.N + nn) / 4u] = r; }}
+    }} }}""")
+    return f"""{MM_PARAMS}
+@group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> p: P;
+@group(0) @binding(4) var<storage, read> bias: array<f32>;
+var<workgroup> As: array<vec4<f32>, {bk * bm // 4}>;
+var<workgroup> Bs: array<vec4<f32>, {bk * bn // 4}>;
+@compute @workgroup_size({bn // tn}, {bm // tm})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+  let t = lid.y * {bn // tn}u + lid.x;
+  let m0 = wg.y * {bm}u; let n0 = wg.x * {bn}u;
+  let kbeg = select(wg.z, 0u, p.slices == 1u) * p.kslice; let kend = min(p.K, kbeg + p.kslice);
+  let bz = select(0u, wg.z, p.slices == 1u);
+{decl}
+  for (var k0 = kbeg; k0 < kend; k0 += {bk}u) {{
+{loader("a", bm, a_kfast, "As")}
+{loader("b", bn, not b_nfast, "Bs")}
+    workgroupBarrier();
+    for (var kk = 0u; kk < {bk}u; kk++) {{
+      let ab = kk * {bm // 4}u + lid.y * {tm // 4}u; let bb = kk * {bn // 4}u + lid.x * {tn // 4}u;
+{inner}
+    }}
+    workgroupBarrier();
+  }}
+{chr(10).join(epi)}
+}}
+"""
+

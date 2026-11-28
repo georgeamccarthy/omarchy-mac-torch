@@ -63,6 +63,11 @@ def _conv_planner(kind, n, ci, co, ih, iw, oh, ow, ks, stride, pad, tile_index=-
 
 
 def _mm_planner(a_kfast, b_nfast, tile_index):
+    if tile_index < 0:  # vectorised kernel (all operands 16-byte aligned)
+        bm, bn, tm, tn, bk = _gemm.MM_VEC_TILE
+        name = f"mmv:{'k' if a_kfast else 'm'}{'n' if b_nfast else 'k'}:{bm}x{bn}x{tm}x{tn}x{bk}"
+        core.register_source(name, _gemm.mm_vec_source(bm, bn, tm, tn, bk, a_kfast, b_nfast))
+        return (name, bm, bn)
     bm, bn, tm, tn = _gemm.TILES[tile_index]
     name = f"mm2:{'k' if a_kfast else 'm'}{'n' if b_nfast else 'k'}:{bm}x{bn}x{tm}x{tn}"
     core.register_source(name, _gemm.source(4, bm, bn, tm, tn, a_kfast, b_nfast))
@@ -83,6 +88,7 @@ def validate_kernels():
     for a in (False, True):
         for b in (False, True):
             _mm_planner(a, b, 0)
+            _mm_planner(a, b, -1)
     return core.validate_kernels()
 
 

@@ -5,6 +5,11 @@
 nanoGPT (`model.py`, `train.py`'s loop and `sample.py`) now runs with no CPU fallbacks: training with the default
 `bias=False` LayerNorm, gradient clipping and `compile = True`, and `generate()` with top-k sampling.
 
+Faster:
+- matmul (`mm`, `addmm`, `bmm`) uses a vectorised kernel when every operand is 16-byte aligned: vec4 loads and
+  stores, operands with k as the fast dimension transposed in registers, 128x128 tiles with a 32-deep K-tile. 1.27 vs
+  0.82 TFLOP/s on GPT-2's shapes; a GPT-2 124M training step goes from 641 to 487 ms (3.1x the CPU).
+
 Added:
 - layer norm with only a weight or only a bias, forward and backward (nanoGPT's `bias=False` LayerNorm).
 - `linalg_vector_norm` (orders 1, 2, inf, -inf and any p > 0) and `amax` / `amin`, so `clip_grad_norm_` stays on the
