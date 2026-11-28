@@ -46,3 +46,16 @@ memory is the fix (roadmap #4).
 
 next levers: subgroup operations (share operands across a simd instead of through shared memory) and cooperative
 matrix (`docs/roadmap.md` #3). the template is at ~15% of fp32 peak.
+
+## gpt-2 124m, round 2 (batch 4 x 128, adamw): 477 -> 465 ms/step
+- column reductions (bias grads, `sum(dim=0)`) had one workgroup per column, so lanes read `inner` floats apart. new
+  `reduce_cols` (16 columns x 16 row lanes, coalesced): 13.6 -> 8.1 ms/step.
+- layernorm weight/bias grads were three elementwise passes plus two reductions; now one coalesced `ln_bwd_w` pass:
+  19 -> 5 ms/step.
+
+tried, no effect:
+- adamw is at memory bandwidth already (3.5 GB/step at ~91 GB/s, the same as a plain copy); a vec4 adam kernel changed nothing.
+- matmul: interleaving each thread's columns so simd lanes read consecutive shared vec4s (bank conflicts), and a runtime
+  k-loop trip count to stop unrolling (instruction cache): both within noise. a tile sweep (9 configs) confirmed
+  128x128 / 8x8 / bk 32 as the best. matmuls are ~330 of the 465 ms at ~1.3 TFLOP/s (~25% of fp32 peak); next is
+  sharing operands through subgroup shuffles (needs wgpu's subgroup feature enabled) instead of threadgroup memory.

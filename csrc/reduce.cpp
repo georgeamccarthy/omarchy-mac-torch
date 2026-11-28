@@ -56,6 +56,10 @@ static void launch_reduce(const Tensor& x, int64_t outer, int64_t red, int64_t i
   }
   Buf* ub = uniform({u(outer), u(red), u(inner), u(x.storage_offset()), u(out.storage_offset()), fbits(scale), mode, 0});
   uint32_t gx, gy;
+  if (inner >= 16 && red >= 64 && outer <= 65535) {  // wide columns: coalesced column reduction
+    launch("reduce_cols", {bind(x), bind(out), bind_buf(ub)}, u(cdiv(inner, 16)), u(outer));
+    return;
+  }
   if (red >= 64 || outs < 4096) {  // one workgroup per output, tree reduction
     grid(outs, 1, gx, gy);
     launch("reduce_wg", {bind(x), bind(out), bind_buf(ub)}, gx, gy);
