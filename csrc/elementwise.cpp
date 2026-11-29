@@ -99,7 +99,16 @@ static void launch_ew(uint32_t op, const Tensor* a, const Tensor* b, const Tenso
   Buf* B = (b && !fb) ? bufof(*b) : dummy_buf();
   uint32_t gx, gy;
   grid(total, 256, gx, gy);
-  launch("ew", {bind_buf(A), bind_buf(B), bind(out), bind_buf(uniform(w))}, gx, gy);
+  // One pipeline per (op, rank): ew.wgsl with both baked in as constants, so the compiler drops the other ~40 cases
+  // (whose registers otherwise lower occupancy for every op) and unrolls the index loop.
+  std::string name = "ew_" + std::to_string(op) + "_" + std::to_string(L.nd);
+  if (!has_source(name)) {
+    std::string src = source_of("ew");
+    for (auto [from, to] : {std::pair<std::string, std::string>{"e.op", "OPC"}, {"e.nd", "NDC"}})
+      for (size_t pos; (pos = src.find(from)) != std::string::npos;) src.replace(pos, from.size(), to);
+    register_source(name, "const OPC: u32 = " + std::to_string(op) + "u;\nconst NDC: u32 = " + std::to_string(L.nd) + "u;\n" + src);
+  }
+  launch(name.c_str(), {bind_buf(A), bind_buf(B), bind(out), bind_buf(uniform(w))}, gx, gy);
 }
 
 void ew_into(uint32_t op, const Tensor* a, const Tensor* b, const Tensor& out, float alpha, float sval) {

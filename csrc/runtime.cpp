@@ -289,6 +289,12 @@ static std::unordered_map<std::string, std::string>& sources() {
 }
 
 void register_source(const std::string& name, const std::string& wgsl) { sources()[name] = wgsl; }
+bool has_source(const std::string& name) { return sources().count(name) > 0; }
+const std::string& source_of(const std::string& name) {
+  auto it = sources().find(name);
+  TORCH_CHECK(it != sources().end(), "omarchy-mac-torch: unknown kernel ", name);
+  return it->second;
+}
 
 // SPIR-V kernels (GLSL compiled at build time, csrc/kernels/*.comp), with their bindings spelled out because
 // passthrough modules have no reflection: kinds[i] is 'r' (read-only storage), 'w' (read-write storage), 'u' (uniform).

@@ -75,6 +75,8 @@ size_t memory_allocated();
 size_t memory_reserved();
 
 void register_source(const std::string& name, const std::string& wgsl);
+bool has_source(const std::string& name);
+const std::string& source_of(const std::string& name);
 std::vector<std::string> validate_kernels();  // compile every registered kernel; returns "name: error" for failures
 Buf* uniform(const std::vector<uint32_t>& words);
 void pin(Buf* b);
