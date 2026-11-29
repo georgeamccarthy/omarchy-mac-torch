@@ -25,8 +25,19 @@ static MmKernel mm_kernel(bool a_kfast, bool b_nfast, int tile) {
 // fall back to the WGSL kernel. Small outputs are split along K (partials reduced by mm_reduce).
 struct CoopCfg { const char* tag; int bm, bn; };
 static const CoopCfg k_coop_cfgs[] = {{"424416", 128, 64}, {"224416", 64, 64}};
-static bool mm_coop(const Tensor& a, const Tensor& b, const Tensor* bias, const Tensor& out, int64_t co, int64_t batch,
-                    uint32_t bsa, uint32_t bsb) {
+static bool mm_coop(const Tensor& a_in, const Tensor& b_in, const Tensor* bias, const Tensor& out, int64_t co,
+                    int64_t batch, uint32_t bsa, uint32_t bsb) {
+  // The kernel stages A best when m is contiguous and B when n is (a SIMD group reads 512 contiguous bytes; with k
+  // contiguous a 16-deep k step reads only 64 bytes per row): k-contiguous operands are transposed first
+  // (transpose.wgsl, near copy bandwidth), ~75/N (A) or ~75/M (B) of the GEMM time for up to 2-5x on the GEMM.
+  static const bool kTranspose = [] { const char* e = std::getenv("OMT_COOP_TRANSPOSE"); return !(e && e[0] == '0'); }();
+  Tensor a = a_in, b = b_in;
+  // only for large GEMMs: on GPT-2's 512 x 768..3072 layers the copies and extra launches cost more than they save
+  double work = (double)a_in.size(0) * (double)a_in.size(1) * (double)b_in.size(1);
+  if (kTranspose && batch == 1 && work >= 1e10 && coop_available()) {
+    if (a.stride(1) == 1 && a.stride(0) != 1) a = a.t().contiguous().t();
+    if (b.stride(0) == 1 && b.stride(1) != 1) b = b.contiguous();
+  }
   int64_t M = a.size(0), K = a.size(1), N = b.size(1);
   auto m4 = [](int64_t v) { return v % 4 == 0; };
   bool akf = a.stride(1) == 1, bnf = b.stride(1) == 1;

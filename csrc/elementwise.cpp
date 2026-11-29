@@ -175,6 +175,21 @@ static void host_copy_into(const Tensor& cpu, const Tensor& dst) {
   upload_bytes(bufof(dst), off_bytes(dst), span.data_ptr(), span.nbytes());
 }
 
+// A (batched) 2-D transpose into contiguous dst: after dropping size-1 dims, src is [R, C] or [B, R, C] with the R axis
+// contiguous (stride 1) and the C axis not. Tiled through workgroup memory (transpose.wgsl) so both sides coalesce.
+static bool transpose_copy(const Tensor& src, const Tensor& dst) {
+  std::vector<int64_t> sz, st;
+  for (int64_t d = 0; d < src.dim(); d++)
+    if (src.size(d) > 1) { sz.push_back(src.size(d)); st.push_back(src.stride(d)); }
+  size_t n = sz.size();
+  if (n < 2 || n > 3 || st[n - 2] != 1 || st[n - 1] == 1 || dst.numel() < 1024) return false;
+  int64_t R = sz[n - 2], C = sz[n - 1], B = n == 3 ? sz[0] : 1, sb = n == 3 ? st[0] : 0;
+  if (B > 65535) return false;
+  Buf* pr = uniform({u(R), u(C), u(src.storage_offset()), u(sb), u(st[n - 1]), u(dst.storage_offset()), 0, 0});
+  launch("transpose", {bind(src), bind(dst), bind_buf(pr)}, u(cdiv(C, 32)), u(cdiv(R, 32)), u(B));
+  return true;
+}
+
 void copy_dev(const Tensor& src_, const Tensor& dst) {
   TORCH_INTERNAL_ASSERT(src_.scalar_type() == dst.scalar_type());
   if (dst.numel() == 0) return;
@@ -191,6 +206,7 @@ void copy_dev(const Tensor& src_, const Tensor& dst) {
     src = tmp;
   }
   int64_t es = dst.element_size();
+  if (es == 4 && dst.is_contiguous() && transpose_copy(src, dst)) return;
   if (es == 4 || es == 8) {
     launch_ew(ew::COPY, &src, nullptr, dst, 0, 0, (int)(es / 4));
     return;
