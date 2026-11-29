@@ -1,0 +1,59 @@
+diff --git i/Cargo.toml w/Cargo.toml
+index dde9a8c..c48fc66 100644
+--- i/Cargo.toml
++++ w/Cargo.toml
+@@ -133,3 +133,6 @@ bitflags = "2"
+ 
+ [build-dependencies]
+ bindgen = "0.72"
++
++[patch.crates-io]
++wgpu-hal = { path = "vendor/wgpu-hal" }
+diff --git i/ffi/wgpu.h w/ffi/wgpu.h
+index 4f7d4e0..2808e10 100644
+--- i/ffi/wgpu.h
++++ w/ffi/wgpu.h
+@@ -641,7 +641,7 @@ typedef enum WGPUNativeFeature
+     // WGPUNativeFeature_RayHitVertexReturn = 0x00030033,
+     // WGPUNativeFeature_MeshShaderMultiview = 0x00030034,
+     // WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats = 0x00030035,
+-    // WGPUNativeFeature_PassthroughShaders = 0x00030036,
++    WGPUNativeFeature_PassthroughShaders = 0x00030036,
+     /**
+      * Enables shader barycentric coordinates.
+      * 
+diff --git i/src/conv.rs w/src/conv.rs
+index f7e51f9..d24176b 100644
+--- i/src/conv.rs
++++ w/src/conv.rs
+@@ -494,7 +494,7 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
+             // TODO(wgpu.h)
+             memory_hints: Default::default(),
+             trace: Default::default(),
+-            experimental_features: wgt::ExperimentalFeatures::disabled(),
++            experimental_features: unsafe { wgt::ExperimentalFeatures::enabled() },
+         },
+         match des.uncapturedErrorCallbackInfo.callback {
+             None => None,
+@@ -1405,9 +1405,9 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
+     // if features.contains(wgt::Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS) {
+     //     temp.push(native::WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats);
+     // }
+-    // if features.contains(wgt::Features::PASSTHROUGH_SHADERS) {
+-    //     temp.push(native::WGPUNativeFeature_PassthroughShaders);
+-    // }
++    if features.contains(wgt::Features::PASSTHROUGH_SHADERS) {
++        temp.push(native::WGPUNativeFeature_PassthroughShaders);
++    }
+     if features.contains(wgt::Features::SHADER_BARYCENTRICS) {
+         temp.push(native::WGPUNativeFeature_ShaderBarycentrics);
+     }
+@@ -1520,7 +1520,7 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
+         // native::WGPUNativeFeature_RayHitVertexReturn => Some(Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN),
+         // native::WGPUNativeFeature_MeshShaderMultiview => Some(Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW),
+         // native::WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats => Some(Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS),
+-        // native::WGPUNativeFeature_PassthroughShaders => Some(Features::PASSTHROUGH_SHADERS),
++        native::WGPUNativeFeature_PassthroughShaders => Some(Features::PASSTHROUGH_SHADERS),
+         native::WGPUNativeFeature_ShaderBarycentrics => Some(Features::SHADER_BARYCENTRICS),
+         native::WGPUNativeFeature_SelectiveMultiview => Some(Features::SELECTIVE_MULTIVIEW),
+         // TODO: requires wgpu.h api change

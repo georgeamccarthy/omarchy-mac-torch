@@ -35,9 +35,9 @@ Training, same weights, data and optimizer on both, 5 steps after a warm-up. Mac
 | MobileNetV3-Small style, batch 32 | 59 | 30 | **2.0x** | none |
 | ViT (small), batch 32 | 81 | 62 | **1.3x** | none |
 | GPT (small), batch 16 x 64 tokens | 50 | 32 | **1.5x** | none |
-| GPT-2 124M (nanoGPT), batch 4 x 128 tokens, AdamW | 1495 | 451 | **3.3x** | none |
+| GPT-2 124M (nanoGPT), batch 4 x 128 tokens, AdamW | 1495 | 273 | **5.5x** | none |
 
-Convnets are where this backend is strongest. Small transformers run entirely on the GPU and edge past the CPU; their time goes to many small elementwise kernels, which graph replay (`docs/roadmap.md`) should cut. At GPT-2 size the matmuls dominate and the gap opens up: nanoGPT's GPT-2 124M trains 3.3x faster than the CPU (451 ms/step, down from 641 before the vectorised matmul and 487 before faster reductions, LayerNorm gradients and elementwise indexing), with `generate()`, gradient clipping, GradScaler and `torch.compile` all on the GPU. CPU times vary by about 10% between runs. The GPT-2 row is measured separately (`notes/scripts/record_gpt2.py`: 8 steps after a warm-up); the others come from `tools/acceptance.py`.
+Convnets are where this backend is strongest. Small transformers run entirely on the GPU and edge past the CPU; their time goes to many small elementwise kernels, which graph replay (`docs/roadmap.md`) should cut. At GPT-2 size the matmuls dominate and the gap opens up: nanoGPT's GPT-2 124M trains 5.5x faster than the CPU (273 ms/step) when the driver exposes the GPU's matrix unit, which the matmul then uses (`notes/coop-matrix.md`: a patched Honeykrisp and wgpu-native for now). On the stock driver it is 3.3x (451 ms/step, down from 641 before the vectorised matmul and 487 before faster reductions, LayerNorm gradients and elementwise indexing), with `generate()`, gradient clipping, GradScaler and `torch.compile` all on the GPU. CPU times vary by about 10% between runs. The GPT-2 row is measured separately (`notes/scripts/record_gpt2.py`: 8 steps after a warm-up); the others come from `tools/acceptance.py`.
 
 The animations play back real measured step times (`notes/scripts/record_training.py` records them, `tools/make_animation.py` draws them, and `uv run --with playwright tools/make_video.py` renders MP4s for sharing in `docs/`): AlexNet at the top, ResNet-18 and MobileNetV3 here.
 
@@ -104,6 +104,8 @@ You need Linux on an Apple Silicon Mac with the Honeykrisp Vulkan driver working
 This builds on a lot of other people's work.
 
 - [omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) runs MLX on the Apple GPU under Omarchy through Honeykrisp, and [metal2vk](https://github.com/joshuaswarren/metal2vk), from the same project, compiles Metal kernels to Vulkan. This project is the PyTorch version of the same idea, and omarchy-mlx is the closest prior art.
+- Joshua Warren's [Honeykrisp cooperative-matrix patches](https://github.com/joshuaswarren/mesa-1/tree/jw16/omacom-pr) expose the GPU's matrix unit through Vulkan, and omarchy-mlx's `matmul_coopmat.comp` is where the matrix-unit matmul (`csrc/kernels/mm_coop.comp`) started.
+- [dougallj/applegpu](https://github.com/dougallj/applegpu) (the Apple GPU instruction set, including `simd_matrix_fmadd32`) and [philipturner/metal-benchmarks](https://github.com/philipturner/metal-benchmarks) (why plain fp32 FMAs top out at half the peak, and what occupancy the ALUs need) explained the hardware limits.
 - [Asahi Linux](https://asahilinux.org/) and [Mesa's Honeykrisp](https://docs.mesa3d.org/drivers/asahi.html) made the GPU usable on Linux at all. None of this works without that driver.
 - [Omarchy](https://omarchy.org/), which I run this on.
 - [wgpu-native](https://github.com/gfx-rs/wgpu-native), which runs the WGSL kernels over Vulkan.

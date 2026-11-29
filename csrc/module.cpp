@@ -26,6 +26,7 @@ PYBIND11_MODULE(_native, m) {
   m.def("memory_allocated", []() { return (int64_t)memory_allocated(); });
   m.def("memory_reserved", []() { return (int64_t)memory_reserved(); });
   m.def("adapter_name", &adapter_name);
+  m.def("coop_available", &coop_available);
   m.def("set_debug", [](bool on) { OMT_LOCK; stats().debug = on; });
   m.def("debug_time_kernels", [](bool b) { OMT_LOCK; stats().time_each = b; });
   m.def("debug_skip_submit", [](bool b) { OMT_LOCK; stats().skip = b; });

@@ -29,6 +29,7 @@ struct Ctx {
   WGPUDevice device = nullptr;
   WGPUQueue queue = nullptr;
   bool ready = false;
+  bool coop = false;  // cooperative matrices + SPIR-V passthrough (the matrix-unit GEMM, csrc/kernels/mm_coop.comp)
 };
 static Ctx C;
 static std::mutex g_err_mu;
@@ -107,6 +108,17 @@ void init_ctx() {
   wgpuAdapterGetLimits(C.adapter, &lim);
   WGPUDeviceDescriptor dd = {};
   dd.requiredLimits = &lim;
+  // The matrix-unit GEMM needs cooperative matrices (an experimental wgpu feature: the bundled wgpu-native is built to
+  // allow it) and SPIR-V passthrough (the kernel is GLSL compiled at build time). OMARCHY_MAC_TORCH_COOP=0 disables it.
+  const WGPUFeatureName k_coop = (WGPUFeatureName)0x0003003B, k_pass = (WGPUFeatureName)0x00030036;
+  std::vector<WGPUFeatureName> feats;
+  const char* ce = std::getenv("OMARCHY_MAC_TORCH_COOP");
+  if (!(ce && ce[0] == '0') && wgpuAdapterHasFeature(C.adapter, k_coop) && wgpuAdapterHasFeature(C.adapter, k_pass)) {
+    feats = {k_coop, k_pass};
+    C.coop = true;
+  }
+  dd.requiredFeatureCount = feats.size();
+  dd.requiredFeatures = feats.data();
   dd.uncapturedErrorCallbackInfo.callback = on_uncaptured;
   dd.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
   dd.deviceLostCallbackInfo.callback = on_lost;
@@ -121,9 +133,21 @@ void init_ctx() {
   dci.userdata2 = &df;
   wgpuAdapterRequestDevice(C.adapter, &dd, dci);
   wait_until(df);
+  if (!C.device && C.coop) {  // the experimental features were refused: retry without them
+    C.coop = false;
+    dd.requiredFeatureCount = 0;
+    df = false;
+    wgpuAdapterRequestDevice(C.adapter, &dd, dci);
+    wait_until(df);
+  }
   TORCH_CHECK(C.device, "omarchy-mac-torch: could not create the GPU device");
   C.queue = wgpuDeviceGetQueue(C.device);
   C.ready = true;
+}
+
+bool coop_available() {
+  init_ctx();
+  return C.coop;
 }
 
 std::string adapter_name() {
@@ -266,6 +290,22 @@ static std::unordered_map<std::string, std::string>& sources() {
 
 void register_source(const std::string& name, const std::string& wgsl) { sources()[name] = wgsl; }
 
+// SPIR-V kernels (GLSL compiled at build time, csrc/kernels/*.comp), with their bindings spelled out because
+// passthrough modules have no reflection: kinds[i] is 'r' (read-only storage), 'w' (read-write storage), 'u' (uniform).
+struct SpirvKernel { std::vector<uint32_t> words; std::string kinds; };
+static std::unordered_map<std::string, SpirvKernel>& spirv_sources() {
+  static std::unordered_map<std::string, SpirvKernel> s;
+  return s;
+}
+struct EmbeddedSpirv { const char* name; const char* kinds; const uint32_t* words; size_t n; };
+#include "spirv_gen.inc"
+static struct RegisterSpirv {
+  RegisterSpirv() {
+    for (auto& k : k_spirv)
+      if (k.name) spirv_sources()[k.name] = {std::vector<uint32_t>(k.words, k.words + k.n), k.kinds};
+  }
+} g_register_spirv;
+
 // kernels shipped as csrc/kernels/*.wgsl, embedded by tools/build_native.py
 struct EmbeddedKernel { const char* name; const char* src; };
 static const EmbeddedKernel k_embedded[] = {
@@ -296,7 +336,12 @@ static std::string compile(const std::string& wgsl, WGPUComputePipeline* out) {
   WGPUShaderModuleDescriptor md = {};
   md.nextInChain = &src.chain;
   push_scopes();
-  WGPUShaderModule mod = wgpuDeviceCreateShaderModule(C.device, &md);
+  // Our kernels are trusted: naga's loop-bounding counters are never added (every kernel loop terminates), and its
+  // bounds checks only while the driver's robust buffer access is on. WGPU_DISABLE_ROBUSTNESS=1 (honoured by the
+  // bundled wgpu-native) turns that off too: kernels guard their own indices, as on CUDA or Metal.
+  const char* nr = std::getenv("WGPU_DISABLE_ROBUSTNESS");
+  WGPUShaderRuntimeChecks checks = (nr && nr[0] == '1') ? WGPUShaderRuntimeChecks_None : WGPUShaderRuntimeChecks_BoundsChecks;
+  WGPUShaderModule mod = wgpuDeviceCreateShaderModuleTrusted(C.device, &md, checks);
   WGPUComputePipelineDescriptor pd = {};
   pd.compute.module = mod;
   pd.compute.entryPoint = sv("main");
@@ -307,9 +352,57 @@ static std::string compile(const std::string& wgsl, WGPUComputePipeline* out) {
   return e;
 }
 
+static std::string compile_spirv(const SpirvKernel& k, Pipe& pp) {
+  std::vector<WGPUBindGroupLayoutEntry> es(k.kinds.size());
+  for (size_t i = 0; i < k.kinds.size(); i++) {
+    es[i] = {};
+    es[i].binding = (uint32_t)i;
+    es[i].visibility = WGPUShaderStage_Compute;
+    char c = k.kinds[i];
+    es[i].buffer.type = c == 'u' ? WGPUBufferBindingType_Uniform
+                        : c == 'w' ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
+    if (c == 'w') pp.rw.push_back((int)i);
+    else if (c == 'r') pp.ro.push_back((int)i);
+  }
+  push_scopes();
+  WGPUBindGroupLayoutDescriptor ld = {};
+  ld.entryCount = es.size();
+  ld.entries = es.data();
+  pp.layout = wgpuDeviceCreateBindGroupLayout(C.device, &ld);
+  WGPUPipelineLayoutDescriptor pld = {};
+  pld.bindGroupLayoutCount = 1;
+  pld.bindGroupLayouts = &pp.layout;
+  WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(C.device, &pld);
+  WGPUShaderModuleDescriptorSpirV md = {};
+  md.sourceSize = (uint32_t)k.words.size();
+  md.source = k.words.data();
+  WGPUShaderModule mod = wgpuDeviceCreateShaderModuleSpirV(C.device, &md);
+  WGPUComputePipelineDescriptor pd = {};
+  pd.layout = pl;
+  pd.compute.module = mod;
+  pd.compute.entryPoint = sv("main");
+  pp.p = wgpuDeviceCreateComputePipeline(C.device, &pd);
+  std::string e = pop_scopes();
+  wgpuShaderModuleRelease(mod);
+  wgpuPipelineLayoutRelease(pl);
+  return e;
+}
+
 static int pipe_id(const std::string& name) {
   auto it = g_pipe_ids.find(name);
   if (it != g_pipe_ids.end()) return it->second;
+  auto sp = spirv_sources().find(name);
+  if (sp != spirv_sources().end()) {
+    init_ctx();
+    TORCH_CHECK(C.coop, "omarchy-mac-torch: kernel ", name, " needs cooperative matrices");
+    Pipe pp;
+    std::string e = compile_spirv(sp->second, pp);
+    TORCH_CHECK(e.empty(), "omarchy-mac-torch: kernel ", name, " failed to compile: ", e);
+    g_pipes.push_back(pp);
+    int id = (int)g_pipes.size() - 1;
+    g_pipe_ids[name] = id;
+    return id;
+  }
   auto s = sources().find(name);
   TORCH_CHECK(s != sources().end(), "omarchy-mac-torch: unknown kernel ", name);
   init_ctx();
@@ -334,6 +427,14 @@ std::vector<std::string> validate_kernels() {
     if (p) wgpuComputePipelineRelease(p);
     if (!e.empty()) bad.push_back(kv.first + ": " + e);
   }
+  if (C.coop)
+    for (auto& kv : spirv_sources()) {
+      Pipe pp;
+      std::string e = compile_spirv(kv.second, pp);
+      if (pp.p) wgpuComputePipelineRelease(pp.p);
+      if (pp.layout) wgpuBindGroupLayoutRelease(pp.layout);
+      if (!e.empty()) bad.push_back(kv.first + ": " + e);
+    }
   return bad;
 }
 

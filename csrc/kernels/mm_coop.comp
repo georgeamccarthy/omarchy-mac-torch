@@ -1,0 +1,177 @@
+#version 460
+// Dense f32 GEMM on the Apple GPU's 8x8x8 matrix unit (simd_matrix_fmadd32), through VK_KHR_cooperative_matrix
+// (subgroup scope). Compiled to SPIR-V at build time (tools/build_native.py) and loaded through wgpu-native's SPIR-V
+// passthrough; used by mm/addmm/bmm when the driver exposes cooperative matrices (linalg.cpp).
+//
+// Structure after omarchy-mlx's matmul_coopmat.comp (github.com/joshuaswarren/omarchy-mlx, MIT): staging through
+// shared memory with masked tails, transpose flags, fused epilogue. Changes that took it from ~0.7 to ~3.4 TFLOP/s on
+// an M1 Pro: WM x WN subgroups per workgroup, each owning TM x TN 8x8 accumulators; vec4 global loads; operands moved
+// from shared memory into matrix registers with one 64-bit load per lane using the hardware fragment layout (lane l
+// holds row ((l>>1)&3) + 4*(l>>4), columns c and c+1 with c = 2*(l&1) + 4*((l>>3)&1), the same for A, B and C);
+// A fragments kept live while B fragments stream one at a time; an unchecked fast path for interior tiles.
+//
+// C = A @ B (+ bias[n]).  A_COLMAJ 0: A(m,k) at a_off + m*lda + k; 1: at a_off + k*lda + m.
+//                         B_COLMAJ 0: B(k,n) at b_off + k*ldb + n; 1: at b_off + n*ldb + k.
+// Requires M, N, K, lda, ldb, a_off, b_off % 4 == 0 (vec4 loads; checked by the caller). Tails in M and N masked.
+// Grid: (cdiv(N, BN), cdiv(M, BM), z). slices == 1: z is the batch index (A/B advance by bsa/bsb, C by M*N).
+// slices > 1 (split-K): z is the K slice [z*kslice, min(K, (z+1)*kslice)); C is the partial buffer at z*M*N, no bias.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+const uint BM = WM * TM * 8u, BN = WN * TN * 8u, NT = WM * WN * 32u;
+const uint PAD = 2u, LDA = BK + PAD, LDB = BN + PAD;  // shared row strides in floats
+layout(local_size_x = NT) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InA { vec4 a4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer InB { vec4 b4[]; };
+layout(set = 0, binding = 2, std430) buffer Out { float c[]; };
+layout(set = 0, binding = 3, std140) uniform Params {
+  uint M, N, K, has_bias, a_off, b_off, c_off, bias_off, lda, ldb, kslice, slices, bsa, bsb;
+} p;
+layout(set = 0, binding = 4, std430) readonly buffer Bias { float bias[]; };
+
+shared vec2 As[BM * LDA / 2u];  // A block, row-major (m rows, k cols)
+shared vec2 Bs[BK * LDB / 2u];  // B block, row-major (k rows, n cols)
+
+#define CM(use) coopmat<float, gl_ScopeSubgroup, 8, 8, use>
+
+void main() {
+  uint t = gl_LocalInvocationID.x, l = gl_SubgroupInvocationID, sg = t >> 5;
+  uint sgm = sg / WN, sgn = sg % WN;
+  uint m0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN, z = gl_WorkGroupID.z;
+  bool split = p.slices > 1u;
+  uint bz = split ? 0u : z;
+  uint kbeg = split ? z * p.kslice : 0u, kend = split ? min(p.K, kbeg + p.kslice) : p.K;
+  uint aoff = p.a_off + bz * p.bsa, boff = p.b_off + bz * p.bsb;
+  uint frow = ((l >> 1) & 3u) + 4u * (l >> 4), fcol = 2u * (l & 1u) + 4u * ((l >> 3) & 1u);
+  uint fa = ((sgm * TM * 8u + frow) * LDA + fcol) >> 1;  // this lane's vec2 index of its first A / B fragment
+  uint fb = (frow * LDB + sgn * TN * 8u + fcol) >> 1;
+
+  CM(gl_MatrixUseAccumulator) acc[TM][TN];
+  [[unroll]] for (uint i = 0; i < TM; ++i)
+    [[unroll]] for (uint j = 0; j < TN; ++j) acc[i][j] = CM(gl_MatrixUseAccumulator)(0.0);
+
+  // ---- staging: per-thread items of the BM x BK A block and the BK x BN B block ----
+#if A_COLMAJ == 0
+  const uint TA = BM * BK / 4u;  // items of 1 m x 4 k (one vec4)
+#else
+  const uint TA = BM * BK / 8u;  // items of 4 m x 2 k (two vec4)
+#endif
+#if B_COLMAJ == 0
+  const uint TB = BK * BN / 4u;  // items of 1 k x 4 n
+#else
+  const uint TB = BK * BN / 8u;  // items of 4 k x 2 n
+#endif
+  const uint NA = (TA + NT - 1u) / NT, NB = (TB + NT - 1u) / NT;
+#define OKA(q) (TA % NT == 0u || t + (q) * NT < TA)
+#define OKB(q) (TB % NT == 0u || t + (q) * NT < TB)
+#if A_COLMAJ == 0
+#define A_ITEM(q) uint e = t + (q) * NT; uint m = e / (BK / 4u), k = (e % (BK / 4u)) * 4u;
+#else
+#define A_ITEM(q) uint e = t + (q) * NT; uint m = (e % (BM / 4u)) * 4u, k = (e / (BM / 4u)) * 2u;
+#endif
+#if B_COLMAJ == 0
+#define B_ITEM(q) uint e = t + (q) * NT; uint k = e / (BN / 4u), n = (e % (BN / 4u)) * 4u;
+#else
+#define B_ITEM(q) uint e = t + (q) * NT; uint k = (e % (BK / 4u)) * 4u, n = (e / (BK / 4u)) * 2u;
+#endif
+  vec4 ra0[NA], ra1[NA], rb0[NB], rb1[NB];
+  // word index of each item's first element at k = 0 (k offsets are added per step)
+  uint ia[NA], ib[NB];
+  [[unroll]] for (uint q = 0; q < NA; ++q) if (OKA(q)) {
+    A_ITEM(q) ia[q] = A_COLMAJ == 0 ? aoff + (m0 + m) * p.lda + k : aoff + k * p.lda + m0 + m;
+  }
+  [[unroll]] for (uint q = 0; q < NB; ++q) if (OKB(q)) {
+    B_ITEM(q) ib[q] = B_COLMAJ == 0 ? boff + k * p.ldb + n0 + n : boff + (n0 + n) * p.ldb + k;
+  }
+  uint ksA = A_COLMAJ == 0 ? 1u : p.lda, ksB = B_COLMAJ == 0 ? p.ldb : 1u;
+  bool interior = m0 + BM <= p.M && n0 + BN <= p.N && (kend - kbeg) % BK == 0u;
+
+  for (uint k0 = kbeg; k0 < kend; k0 += BK) {
+    barrier();
+    if (interior) {  // no bounds checks
+      [[unroll]] for (uint q = 0; q < NA; ++q) if (OKA(q)) {
+        ra0[q] = a4[(ia[q] + k0 * ksA) >> 2];
+        if (A_COLMAJ == 1) ra1[q] = a4[(ia[q] + (k0 + 1u) * ksA) >> 2];
+      }
+      [[unroll]] for (uint q = 0; q < NB; ++q) if (OKB(q)) {
+        rb0[q] = b4[(ib[q] + k0 * ksB) >> 2];
+        if (B_COLMAJ == 1) rb1[q] = b4[(ib[q] + p.ldb + k0 * ksB) >> 2];
+      }
+    } else {         // masked: out-of-range rows, columns and k read as zero
+      [[unroll]] for (uint q = 0; q < NA; ++q) if (OKA(q)) {
+        A_ITEM(q)
+#if A_COLMAJ == 0
+        bool ok = m0 + m < p.M && k0 + k < kend;
+        ra0[q] = ok ? a4[(ia[q] + k0) >> 2] : vec4(0);
+#else
+        bool okm = m0 + m < p.M;
+        ra0[q] = okm && k0 + k < kend ? a4[(ia[q] + k0 * ksA) >> 2] : vec4(0);
+        ra1[q] = okm && k0 + k + 1u < kend ? a4[(ia[q] + (k0 + 1u) * ksA) >> 2] : vec4(0);
+#endif
+      }
+      [[unroll]] for (uint q = 0; q < NB; ++q) if (OKB(q)) {
+        B_ITEM(q)
+#if B_COLMAJ == 0
+        bool ok = k0 + k < kend && n0 + n < p.N;
+        rb0[q] = ok ? b4[(ib[q] + k0 * ksB) >> 2] : vec4(0);
+#else
+        bool okk = k0 + k < kend;
+        rb0[q] = okk && n0 + n < p.N ? b4[(ib[q] + k0) >> 2] : vec4(0);
+        rb1[q] = okk && n0 + n + 1u < p.N ? b4[(ib[q] + p.ldb + k0) >> 2] : vec4(0);
+#endif
+      }
+    }
+    [[unroll]] for (uint q = 0; q < NA; ++q) if (OKA(q)) {
+      A_ITEM(q) uint s = (m * LDA + k) >> 1;
+#if A_COLMAJ == 0
+      As[s] = ra0[q].xy; As[s + 1u] = ra0[q].zw;
+#else
+      vec4 v0 = ra0[q], v1 = ra1[q];
+      As[s] = vec2(v0.x, v1.x); As[s + LDA / 2u] = vec2(v0.y, v1.y);
+      As[s + LDA] = vec2(v0.z, v1.z); As[s + 3u * LDA / 2u] = vec2(v0.w, v1.w);
+#endif
+    }
+    [[unroll]] for (uint q = 0; q < NB; ++q) if (OKB(q)) {
+      B_ITEM(q) uint s = (k * LDB + n) >> 1;
+#if B_COLMAJ == 0
+      Bs[s] = rb0[q].xy; Bs[s + 1u] = rb0[q].zw;
+#else
+      vec4 v0 = rb0[q], v1 = rb1[q];
+      Bs[s] = vec2(v0.x, v1.x); Bs[s + LDB / 2u] = vec2(v0.y, v1.y);
+      Bs[s + LDB] = vec2(v0.z, v1.z); Bs[s + 3u * LDB / 2u] = vec2(v0.w, v1.w);
+#endif
+    }
+    barrier();
+    // ---- multiply: A fragments live for the k-slice, B fragments streamed and reused across TM ----
+    [[unroll]] for (uint kk = 0; kk < BK; kk += 8u) {
+      CM(gl_MatrixUseA) af[TM];
+      [[unroll]] for (uint i = 0; i < TM; ++i) {
+        vec2 v = As[fa + ((i * 8u * LDA + kk) >> 1)]; af[i][0] = v.x; af[i][1] = v.y;
+      }
+      [[unroll]] for (uint j = 0; j < TN; ++j) {
+        CM(gl_MatrixUseB) bf;
+        vec2 v = Bs[fb + ((kk * LDB + j * 8u) >> 1)]; bf[0] = v.x; bf[1] = v.y;
+        [[unroll]] for (uint i = 0; i < TM; ++i) acc[i][j] = coopMatMulAdd(af[i], bf, acc[i][j]);
+      }
+    }
+  }
+
+  // ---- epilogue: each lane stores its two elements of every tile (+ bias), masked ----
+  uint cz = p.c_off + z * p.M * p.N;
+  bool hb = p.has_bias != 0u && !split;
+  [[unroll]] for (uint j = 0; j < TN; ++j) {
+    uint n = n0 + sgn * TN * 8u + j * 8u + fcol;
+    float b0 = 0.0, b1 = 0.0;
+    if (hb) { if (n < p.N) b0 = bias[p.bias_off + n]; if (n + 1u < p.N) b1 = bias[p.bias_off + n + 1u]; }
+    [[unroll]] for (uint i = 0; i < TM; ++i) {
+      uint m = m0 + sgm * TM * 8u + i * 8u + frow;
+      if (m < p.M) {
+        if (n < p.N) c[cz + m * p.N + n] = acc[i][j][0] + b0;
+        if (n + 1u < p.N) c[cz + m * p.N + n + 1u] = acc[i][j][1] + b1;
+      }
+    }
+  }
+}

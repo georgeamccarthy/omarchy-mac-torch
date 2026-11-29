@@ -104,6 +104,7 @@ void set_queue(int chunk, int depth);
 void set_target_backlog_ms(double ms);
 std::tuple<int, int, int, double> queue_state();
 std::string adapter_name();
+bool coop_available();  // the matrix-unit GEMM can run (cooperative matrices + SPIR-V passthrough)
 
 // ---- tensors ------------------------------------------------------------------------------------------------------
 

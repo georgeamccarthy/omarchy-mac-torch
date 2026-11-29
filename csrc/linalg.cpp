@@ -20,12 +20,58 @@ static MmKernel mm_kernel(bool a_kfast, bool b_nfast, int tile) {
   return k;
 }
 
+// Matrix-unit GEMM (csrc/kernels/mm_coop.comp, SPIR-V variants mm_coop_<A colmaj><B colmaj>_<cfg>): used when the
+// driver exposes cooperative matrices and every dimension, stride and offset is a multiple of 4. Returns false to
+// fall back to the WGSL kernel. Small outputs are split along K (partials reduced by mm_reduce).
+struct CoopCfg { const char* tag; int bm, bn; };
+static const CoopCfg k_coop_cfgs[] = {{"424416", 128, 64}, {"224416", 64, 64}};
+static bool mm_coop(const Tensor& a, const Tensor& b, const Tensor* bias, const Tensor& out, int64_t co, int64_t batch,
+                    uint32_t bsa, uint32_t bsb) {
+  int64_t M = a.size(0), K = a.size(1), N = b.size(1);
+  auto m4 = [](int64_t v) { return v % 4 == 0; };
+  bool akf = a.stride(1) == 1, bnf = b.stride(1) == 1;
+  if (!(akf || a.stride(0) == 1) || !(bnf || b.stride(0) == 1)) return false;
+  int64_t lda = akf ? a.stride(0) : a.stride(1), ldb = bnf ? b.stride(0) : b.stride(1);
+  if (M < 32 || N < 32 || K < 16 || !m4(M) || !m4(N) || !m4(K) || !m4(lda) || !m4(ldb) ||
+      !m4(a.storage_offset()) || !m4(b.storage_offset()) || !m4(bsa) || !m4(bsb) || !coop_available())
+    return false;
+  const CoopCfg* cfg = &k_coop_cfgs[0];
+  if (cdiv(M, cfg->bm) * cdiv(N, cfg->bn) * batch < 96) cfg = &k_coop_cfgs[1];
+  int64_t tiles = cdiv(M, cfg->bm) * cdiv(N, cfg->bn);
+  // split K until there are ~kTarget workgroups (16 cores x a few resident each), keeping slices >= 256 deep
+  static const int64_t kTarget = [] { const char* e = std::getenv("OMT_COOP_SPLIT_TARGET"); return e ? std::atoll(e) : 160; }();
+  int64_t slices = batch > 1 ? 1 : std::max<int64_t>(1, std::min<int64_t>(cdiv(kTarget, tiles), K / 256));
+  int64_t kslice = cdiv(cdiv(K, slices), 16) * 16;
+  slices = cdiv(K, kslice);
+  std::string name = std::string("mm_coop_") + (akf ? "0" : "1") + (bnf ? "0" : "1") + "_" + cfg->tag;
+  uint32_t hb = bias ? 1 : 0, bio = bias ? u(bias->storage_offset()) : 0u;
+  const Tensor& bt = bias ? *bias : a;
+  if (slices == 1) {
+    Buf* pr = uniform({u(M), u(N), u(K), hb, u(a.storage_offset()), u(b.storage_offset()), u(co), bio, u(lda), u(ldb),
+                       u(K), 1, bsa, bsb});
+    launch(name.c_str(), {bind(a), bind(b), bind(out), bind_buf(pr), bind(bt)}, u(cdiv(N, cfg->bn)), u(cdiv(M, cfg->bm)),
+           u(batch));
+    return true;
+  }
+  Tensor part = empty_dev({slices * M * N}, at::kFloat);
+  Buf* pr = uniform({u(M), u(N), u(K), 0, u(a.storage_offset()), u(b.storage_offset()), 0, 0, u(lda), u(ldb),
+                     u(kslice), u(slices), 0, 0});
+  launch(name.c_str(), {bind(a), bind(b), bind(part), bind_buf(pr), bind(bt)}, u(cdiv(N, cfg->bn)), u(cdiv(M, cfg->bm)),
+         u(slices));
+  Buf* rr = uniform({u(M), u(N), 0, hb, 0, 0, u(co), bio, 0, 0, 0, 0, 0, u(slices), 0, 0});
+  uint32_t gx, gy;
+  grid(M * N, 256, gx, gy);
+  launch("mm_reduce", {bind(part), bind(out), bind(bt), bind_buf(rr)}, gx, gy);
+  return true;
+}
+
 // out (contiguous, word offset co) = a @ b (+ bias[n]); a, b any 2-D strides. batch > 1: a and b are 3-D (batch
 // strides from dim 0) and the whole batch is one dispatch (no split-K then).
 static void mm_into(const Tensor& a3, const Tensor& b3, const Tensor* bias, const Tensor& out, int64_t co, int64_t batch = 1) {
   Tensor a = a3.dim() == 3 ? a3.select(0, 0) : a3, b = b3.dim() == 3 ? b3.select(0, 0) : b3;
   uint32_t bsa = batch > 1 ? u(a3.stride(0)) : 0u, bsb = batch > 1 ? u(b3.stride(0)) : 0u;
   int64_t M = a.size(0), K = a.size(1), N = b.size(1);
+  if (mm_coop(a, b, bias, out, co, batch, bsa, bsb)) return;
   const Tensor& bt = bias ? *bias : a;
   int tile = M <= 32 ? 2 : (N <= 32 ? 1 : (M >= 256 && N >= 256 ? 5 : 0));
   // vectorised kernel (tile index -1): every load and store is a 16-byte vec4, so offsets, the non-unit
