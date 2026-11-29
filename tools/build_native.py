@@ -33,7 +33,8 @@ with open(csrc / "kernels_gen.inc", "w") as f:
 # ---- SPIR-V kernels: csrc/kernels/*.comp (GLSL) compiled with glslangValidator into csrc/spirv_gen.inc ----
 # mm_coop: the matrix-unit GEMM, one variant per operand layout (A, B column-major or not) and tile config
 # (WM, WN subgroups x TM, TN 8x8 tiles, BK). Bindings: A, B (read), out (write), params (uniform), bias (read).
-COOP_CFGS = [(4, 2, 4, 4, 16), (2, 2, 4, 4, 16)]
+COOP_CFGS = [(4, 2, 4, 4, 16), (2, 2, 4, 4, 16), (2, 4, 4, 4, 16), (2, 2, 2, 4, 16), (4, 2, 4, 2, 16), (2, 2, 4, 4, 32),
+             (4, 4, 2, 2, 16)]  # linalg.cpp k_coop_cfgs must list the same (tag, BM, BN)
 spirv = []
 glslang = shutil.which("glslangValidator")
 if glslang:

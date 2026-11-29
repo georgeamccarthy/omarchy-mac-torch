@@ -24,7 +24,14 @@ static MmKernel mm_kernel(bool a_kfast, bool b_nfast, int tile) {
 // driver exposes cooperative matrices and every dimension, stride and offset is a multiple of 4. Returns false to
 // fall back to the WGSL kernel. Small outputs are split along K (partials reduced by mm_reduce).
 struct CoopCfg { const char* tag; int bm, bn; };
-static const CoopCfg k_coop_cfgs[] = {{"424416", 128, 64}, {"224416", 64, 64}};
+static const CoopCfg k_coop_cfgs[] = {{"424416", 128, 64}, {"224416", 64, 64}, {"244416", 64, 128}, {"222416", 32, 64},
+                                      {"424216", 128, 32}, {"224432", 64, 64}, {"442216", 64, 64}};
+static constexpr int kNumCoopCfgs = sizeof(k_coop_cfgs) / sizeof(k_coop_cfgs[0]);
+// tile config per GEMM shape: tried once on first use (each candidate timed for ~15 ms) and cached
+static std::unordered_map<std::string, int> g_coop_tuned;
+static bool g_coop_in_tune = false;
+static void coop_launch(const Tensor& a, const Tensor& b, const Tensor* bias, const Tensor& out, int64_t co, int64_t batch,
+                        uint32_t bsa, uint32_t bsb, const CoopCfg& cf, bool akf, bool bnf, int64_t lda, int64_t ldb);
 static bool mm_coop(const Tensor& a_in, const Tensor& b_in, const Tensor* bias, const Tensor& out, int64_t co,
                     int64_t batch, uint32_t bsa, uint32_t bsb) {
   // The kernel stages A best when m is contiguous and B when n is (a SIMD group reads 512 contiguous bytes; with k
@@ -46,8 +53,43 @@ static bool mm_coop(const Tensor& a_in, const Tensor& b_in, const Tensor* bias, 
   if (M < 32 || N < 32 || K < 16 || !m4(M) || !m4(N) || !m4(K) || !m4(lda) || !m4(ldb) ||
       !m4(a.storage_offset()) || !m4(b.storage_offset()) || !m4(bsa) || !m4(bsb) || !coop_available())
     return false;
-  const CoopCfg* cfg = &k_coop_cfgs[0];
-  if (cdiv(M, cfg->bm) * cdiv(N, cfg->bn) * batch < 96) cfg = &k_coop_cfgs[1];
+  static const bool kTune = [] { const char* e = std::getenv("OMT_COOP_TUNE"); return !(e && e[0] == '0'); }();
+  std::string key = std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + "," + (akf ? "k" : "m") +
+                    (bnf ? "n" : "k") + "," + std::to_string(batch) + (bias ? ",b" : "");
+  int ci = cdiv(M, 128) * cdiv(N, 64) * batch < 96 ? 1 : 0;  // untuned default: 128x64, or 64x64 for few tiles
+  auto it = g_coop_tuned.find(key);
+  if (it != g_coop_tuned.end()) ci = it->second;
+  else if (kTune && !g_coop_in_tune) {
+    g_coop_in_tune = true;
+    double best_ms = 1e30;
+    for (int c = 0; c < kNumCoopCfgs; c++) {
+      auto run = [&] { coop_launch(a, b, bias, out, co, batch, bsa, bsb, k_coop_cfgs[c], akf, bnf, lda, ldb); };
+      run();  // warm up (compiles the pipeline)
+      sync_all();
+      auto t0 = std::chrono::steady_clock::now();
+      run();
+      sync_all();
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      int reps = (int)std::max(1.0, std::min(8.0, 15.0 / std::max(ms, 0.05)));
+      if (reps > 1) {
+        auto t1 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; r++) run();
+        sync_all();
+        ms = std::min(ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / reps);
+      }
+      if (ms < best_ms) { best_ms = ms; ci = c; }
+    }
+    g_coop_tuned[key] = ci;
+    g_coop_in_tune = false;
+  }
+  coop_launch(a, b, bias, out, co, batch, bsa, bsb, k_coop_cfgs[ci], akf, bnf, lda, ldb);
+  return true;
+}
+
+static void coop_launch(const Tensor& a, const Tensor& b, const Tensor* bias, const Tensor& out, int64_t co, int64_t batch,
+                        uint32_t bsa, uint32_t bsb, const CoopCfg& cf, bool akf, bool bnf, int64_t lda, int64_t ldb) {
+  int64_t M = a.size(0), K = a.size(1), N = b.size(1);
+  const CoopCfg* cfg = &cf;
   int64_t tiles = cdiv(M, cfg->bm) * cdiv(N, cfg->bn);
   // split K until there are ~kTarget workgroups (16 cores x a few resident each), keeping slices >= 256 deep
   static const int64_t kTarget = [] { const char* e = std::getenv("OMT_COOP_SPLIT_TARGET"); return e ? std::atoll(e) : 160; }();
@@ -62,7 +104,7 @@ static bool mm_coop(const Tensor& a_in, const Tensor& b_in, const Tensor* bias, 
                        u(K), 1, bsa, bsb});
     launch(name.c_str(), {bind(a), bind(b), bind(out), bind_buf(pr), bind(bt)}, u(cdiv(N, cfg->bn)), u(cdiv(M, cfg->bm)),
            u(batch));
-    return true;
+    return;
   }
   Tensor part = empty_dev({slices * M * N}, at::kFloat);
   Buf* pr = uniform({u(M), u(N), u(K), 0, u(a.storage_offset()), u(b.storage_offset()), 0, 0, u(lda), u(ldb),
@@ -73,7 +115,6 @@ static bool mm_coop(const Tensor& a_in, const Tensor& b_in, const Tensor* bias, 
   uint32_t gx, gy;
   grid(M * N, 256, gx, gy);
   launch("mm_reduce", {bind(part), bind(out), bind(bt), bind_buf(rr)}, gx, gy);
-  return true;
 }
 
 // out (contiguous, word offset co) = a @ b (+ bias[n]); a, b any 2-D strides. batch > 1: a and b are 3-D (batch
