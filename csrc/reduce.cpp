@@ -226,6 +226,11 @@ static Tensor softmax_impl(const Tensor& x_, int64_t dim, bool half, uint32_t mo
   Tensor out = empty_dev(x.sizes(), at::kFloat);
   if (!x.numel()) return out;
   uint32_t gx, gy;
+  if (inner == 1 && d <= 256) {  // short last-dim rows (attention scores): 8 rows per workgroup
+    grid(cdiv(outer, 8), 1, gx, gy);
+    launch("softmax_rows", {bind(x), bind(out), bind_buf(uniform({u(outer), u(d), mode, u(x.storage_offset()), 0, 0, 0, 0}))}, gx, gy);
+    return out;
+  }
   grid(outer * inner, 1, gx, gy);
   launch("softmax", {bind(x), bind(out), bind_buf(uniform({u(outer), u(d), u(inner), mode, u(x.storage_offset()), 0, 0, 0}))}, gx, gy);
   return out;
@@ -240,6 +245,11 @@ static Tensor smax_bwd_impl(const Tensor& g_, const Tensor& y_, int64_t dim, at:
   Tensor out = empty_dev(y.sizes(), at::kFloat);
   if (!y.numel()) return out;
   uint32_t gx, gy;
+  if (inner == 1 && d <= 256) {
+    grid(cdiv(outer, 8), 1, gx, gy);
+    launch("softmax_rows_bwd", {bind(g), bind(y), bind(out), bind_buf(uniform({u(outer), u(d), mode, 0, 0, 0, 0, 0}))}, gx, gy);
+    return out;
+  }
   grid(outer * inner, 1, gx, gy);
   launch("softmax_bwd", {bind(g), bind(y), bind(out), bind_buf(uniform({u(outer), u(d), u(inner), mode, 0, 0, 0, 0}))}, gx, gy);
   return out;
