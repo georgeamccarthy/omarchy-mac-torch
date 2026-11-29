@@ -10,7 +10,7 @@ Measured on an M1 Pro (16-core GPU), fp32:
 | | GEMM 2048^3 | GPT-2 124M training step |
 |---|---|---|
 | WGSL GEMM (stock driver) | ~1.3 TFLOP/s | 451 ms |
-| mm_coop | ~3.4 TFLOP/s | 273 ms |
+| mm_coop (+ tuned tiles, transposes, per-op elementwise pipelines) | ~3.4 TFLOP/s | 215 ms |
 
 ## What it needs
 
