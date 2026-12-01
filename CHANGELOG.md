@@ -5,7 +5,19 @@
 nanoGPT (`model.py`, `train.py`'s loop and `sample.py`) now runs with no CPU fallbacks: training with the default
 `bias=False` LayerNorm, gradient clipping and `compile = True`, and `generate()` with top-k sampling.
 
+Fixed:
+- `backward()` on the device failed PyTorch's internal assert `device_ready_queues_.size()` when autograd had
+  already run in the process before `import omarchy_mac_torch` (a long-lived notebook kernel). The import now
+  detects this, warns, and runs backward on the calling thread instead.
+
 Faster:
+- printing a device tensor (`repr`, `print`, debuggers' variable views) formats a CPU copy when every value is shown
+  (at most `PRINT_OPTS.threshold` values) instead of ~6 GPU round trips per value: 605 -> 4 ms for 512 values, same
+  output. Large tensors are summarized by PyTorch and keep the normal path.
+- embedding backward onto a small table (a character vocabulary over a long sequence) sums per workgroup in
+  workgroup memory before touching global memory, instead of every row doing a global compare-and-swap on the same
+  few addresses: 275 -> 4.6 ms for 1M tokens into a 65 x 65 table (a full bigram step 301 -> 24 ms). Used when the
+  table has at most 4096 rows and at least 64 tokens per row on average; GPT-2's embeddings keep the existing kernel.
 - matmul (`mm`, `addmm`, `bmm`) uses a vectorised kernel when every operand is 16-byte aligned: vec4 loads and
   stores, operands with k as the fast dimension transposed in registers, 128x128 tiles with a 32-deep K-tile. 1.27 vs
   0.82 TFLOP/s on GPT-2's shapes; a GPT-2 124M training step goes from 641 to 487 ms (3.1x the CPU).
