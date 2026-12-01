@@ -144,6 +144,21 @@ static Tensor embedding_backward_(const Tensor& g_, const Tensor& idx_, int64_t 
   Tensor out = empty_dev({num_weights, d}, at::kFloat);
   fill_dev(out, 0.f);
   if (!n || !d) return out;
+  // Many rows onto a small table (a character vocabulary over a long sequence): scatter_add_rows' global atomics
+  // would all contend on a few addresses, so sum per workgroup in workgroup memory first and add each partial table
+  // once. Tiles of `tc` columns keep num_weights * tc within the kernel's 4096-float table.
+  constexpr int64_t kTable = 4096;
+  if (num_weights <= kTable && n >= 64 * num_weights) {
+    int64_t max_tc = std::min<int64_t>(d, kTable / num_weights);
+    int64_t tiles = (d + max_tc - 1) / max_tc, tc = (d + tiles - 1) / tiles;
+    int64_t chunks = std::min<int64_t>(std::max<int64_t>((n * tc + 256 * 512 - 1) / (256 * 512), 1), 65535);
+    int64_t rows = (n + chunks - 1) / chunks;
+    chunks = (n + rows - 1) / rows;
+    Buf* ub = uniform({u(n), u(d), (uint32_t)(int32_t)padding_idx, u(g.storage_offset()), u(idx.storage_offset()),
+                       u(num_weights), u(tc), u(rows)});
+    launch("scatter_add_rows_smem", {bind(g), bind(idx), bind(out), bind_buf(ub)}, u(chunks), u(tiles));
+    return out;
+  }
   Buf* ub = uniform({u(n), u(d), (uint32_t)(int32_t)padding_idx, u(g.storage_offset()), u(idx.storage_offset()), u(num_weights), 0, 0});
   uint32_t gx, gy;
   grid(n * d, 256, gx, gy);
