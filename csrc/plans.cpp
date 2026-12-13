@@ -90,13 +90,17 @@ static void gemm_steps(Plan& p, std::vector<Step>& v, int kind, const BRef& a, c
     Buf* part = nb(p, slices * M * N);
     Buf* pr = pbuf_geo(g, M, N, K, kslice, slices);
     add_step(p, v, pl.kernel, {a, b, R_(part), R_(pr)}, u(cdiv(N, pl.bn)), u(cdiv(M, pl.bm)), u(slices));
-    add_step(p, v, "gemm_reduce", {R_(part), out, R_(pbuf_reduce(M, N, slices))}, u(cdiv(M * N, 256)));
+    uint32_t rx, ry;
+    grid(M * N, 256, rx, ry);
+    add_step(p, v, "gemm_reduce", {R_(part), out, R_(pbuf_reduce(M, N, slices))}, rx, ry);
   } else {
     Buf* pr = pbuf_geo(g, M, N, K, cdiv(K, 16) * 16, 1);
     std::vector<BRef> bs = {a, b, out, R_(pr)};
     if (kind == 0) bs.push_back(R_(dummy_buf()));  // the forward kernel declares a bias binding
     for (auto& e : extra) bs.push_back(e);
-    add_step(p, v, pl.kernel, bs, u(cdiv(N, pl.bn)), u(cdiv(M, pl.bm)), 1);
+    uint32_t gy, gz;
+    grid_yz(cdiv(M, pl.bm), gy, gz);
+    add_step(p, v, pl.kernel, bs, u(cdiv(N, pl.bn)), gy, gz);
   }
 }
 

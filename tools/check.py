@@ -13,7 +13,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECKS = ["native_final_check", "alexnet_ops_check", "activation_check", "conv_kinds_check", "eval_check",
-          "grad_accum_check", "storage_check"]
+          "grad_accum_check", "storage_check", "big_dispatch_check"]
 SLOW = [("compile_check", ["2"])]  # torch.compile backend vs the CPU (and its speed)
 quick, full = "--quick" in sys.argv, "--full" in sys.argv
 failed = []

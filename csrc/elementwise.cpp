@@ -193,7 +193,7 @@ static bool transpose_copy(const Tensor& src, const Tensor& dst) {
   size_t n = sz.size();
   if (n < 2 || n > 3 || st[n - 2] != 1 || st[n - 1] == 1 || dst.numel() < 1024) return false;
   int64_t R = sz[n - 2], C = sz[n - 1], B = n == 3 ? sz[0] : 1, sb = n == 3 ? st[0] : 0;
-  if (B > 65535) return false;
+  if (B > kMaxGroups || cdiv(R, 32) > kMaxGroups || cdiv(C, 32) > kMaxGroups) return false;  // one dispatch dim each
   Buf* pr = uniform({u(R), u(C), u(src.storage_offset()), u(sb), u(st[n - 1]), u(dst.storage_offset()), 0, 0});
   launch("transpose", {bind(src), bind(dst), bind_buf(pr)}, u(cdiv(C, 32)), u(cdiv(R, 32)), u(B));
   return true;

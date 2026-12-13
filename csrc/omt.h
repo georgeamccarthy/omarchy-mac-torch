@@ -84,7 +84,12 @@ void unpin(Buf* b);
 
 void launch(const char* kernel, const std::vector<Binding>& b, uint32_t x, uint32_t y = 1, uint32_t z = 1);
 void record_copy(Buf* src, uint64_t src_off, Buf* dst, uint64_t dst_off, uint64_t bytes);  // 4-byte aligned
-void grid(int64_t total, int wg, uint32_t& gx, uint32_t& gy);
+// WebGPU's maxComputeWorkgroupsPerDimension (65535 here; launch() rejects anything larger)
+constexpr uint32_t kMaxGroups = 65535;
+void grid(int64_t total, int wg, uint32_t& gx, uint32_t& gy);  // 1-D work of `total` items over (gx, gy) groups of wg
+// `groups` workgroups (e.g. row tiles) over a (y, z) grid: z = 1 when they fit in y; the kernel takes
+// wg.y + wg.z * nwg.y and bounds-checks the overshoot
+void grid_yz(int64_t groups, uint32_t& gy, uint32_t& gz);
 void submit_pending();
 void sync_all();
 uint64_t last_submission();

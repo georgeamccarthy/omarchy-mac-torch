@@ -28,7 +28,8 @@ def _is_depthwise(m):
     return (type(m) is nn.Conv2d and m.groups == m.in_channels == m.out_channels > 1
             and m.kernel_size[0] == m.kernel_size[1] and m.kernel_size[0] in (3, 5, 7)
             and m.stride == (1, 1) and m.padding == (m.kernel_size[0] // 2,) * 2
-            and m.dilation == (1, 1) and m.padding_mode == "zeros" and m.weight.dtype == torch.float32)
+            and m.dilation == (1, 1) and m.padding_mode == "zeros" and m.weight.dtype == torch.float32
+            and m.in_channels * m.kernel_size[0] ** 2 <= 65535)  # grad weight: one workgroup per (channel, tap)
 
 
 def _is_dense(m):

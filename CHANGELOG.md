@@ -6,6 +6,16 @@ nanoGPT (`model.py`, `train.py`'s loop and `sample.py`) now runs with no CPU fal
 `bias=False` LayerNorm, gradient clipping and `compile = True`, and `generate()` with top-k sampling.
 
 Fixed:
+- a convolution over a large batch (e.g. `Conv2d(1, 16, 3)` on 2500 x 28 x 28: 1.96M output pixels) aborted the
+  whole process with a wgpu panic, "Each current dispatch group size dimension ([1, 122500, 1]) must be less or
+  equal to 65535": the implicit-GEMM kernels put one workgroup per row tile of batch x pixels on the dispatch's y
+  dimension. Row tiles past 65535 now go over a (y, z) grid, in the forward, grad input (also per stride phase),
+  fused-stack plans and the split-K reduce of grad weight. Dispatches that fit are unchanged (z = 1).
+- the same limit in other ops: a matmul / `Linear` over more than ~1M rows runs as row blocks, layer norm over more
+  than 65535 rows stays on the GPU (it used to fall back to the CPU), and column sums over more than ~1M columns,
+  transposes of more than ~2M rows and depthwise grad weight with channels x taps > 65535 take another path instead
+  of crashing. `launch()` now raises a `RuntimeError` naming the kernel and grid for any dispatch over the limit,
+  instead of letting wgpu abort the process. `notes/scripts/big_dispatch_check.py` checks all of these vs the CPU.
 - `backward()` on the device failed PyTorch's internal assert `device_ready_queues_.size()` when autograd had
   already run in the process before `import omarchy_mac_torch` (a long-lived notebook kernel). The import now
   detects this, warns, and runs backward on the calling thread instead.

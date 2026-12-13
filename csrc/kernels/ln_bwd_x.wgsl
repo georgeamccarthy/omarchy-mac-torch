@@ -21,8 +21,11 @@ fn wg_sum(t: u32, v: f32) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
-  let r = wg.x; let dd = s.D; let mu = mean[r]; let rs = rstd[r];
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32,
+        @builtin(num_workgroups) nwg: vec3<u32>) {
+  let r = wg.x + wg.y * nwg.x;  // one workgroup per row, rows over a 2-D grid
+  if (r >= s.R) { return; }
+  let dd = s.D; let mu = mean[r]; let rs = rstd[r];
   var s1 = 0.0; var s2 = 0.0;
   for (var e = t; e < dd; e += 256u) {
     let xh = (x[r * dd + e] - mu) * rs;

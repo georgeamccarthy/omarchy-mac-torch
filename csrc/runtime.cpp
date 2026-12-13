@@ -635,8 +635,15 @@ void sync_all() {
 
 void grid(int64_t total, int wg, uint32_t& gx, uint32_t& gy) {
   int64_t groups = std::max<int64_t>((total + wg - 1) / wg, 1);
-  gx = (uint32_t)std::min<int64_t>(groups, 65535);
+  gx = (uint32_t)std::min<int64_t>(groups, kMaxGroups);
   gy = (uint32_t)((groups + gx - 1) / gx);
+}
+
+void grid_yz(int64_t groups, uint32_t& gy, uint32_t& gz) {
+  groups = std::max<int64_t>(groups, 1);
+  int64_t z = (groups + kMaxGroups - 1) / kMaxGroups;  // 1 whenever it fits: the same dispatch as a plain y grid
+  gy = (uint32_t)((groups + z - 1) / z);
+  gz = (uint32_t)z;
 }
 
 void record_copy(Buf* src, uint64_t so, Buf* dst, uint64_t dO, uint64_t bytes) {
@@ -676,6 +683,11 @@ static WGPUBindGroup bind_group(int p, const std::vector<Binding>& b) {
 
 void launch(const char* kernel, const std::vector<Binding>& b_in, uint32_t x, uint32_t y, uint32_t z) {
   TORCH_CHECK(!g_lost, "omarchy-mac-torch: the GPU device was lost (", g_lost_reason, ")");
+  // WebGPU caps each dispatch dimension; an oversized one is otherwise only caught at submit time, inside wgpu, as a
+  // panic that aborts the process. Fail here instead, naming the kernel, so the op that built it can be found.
+  TORCH_CHECK(x <= kMaxGroups && y <= kMaxGroups && z <= kMaxGroups, "omarchy-mac-torch: kernel '", kernel,
+              "' dispatch of (", x, ", ", y, ", ", z, ") workgroups exceeds the ", kMaxGroups,
+              " per-dimension limit (an op that should tile its grid over more dimensions or launch in chunks)");
   int p = pipe_id(kernel);
   auto& st = stats();
   st.kcount[kernel]++;

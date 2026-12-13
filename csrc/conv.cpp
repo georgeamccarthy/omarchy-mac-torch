@@ -72,8 +72,10 @@ void gemm_forward(const Tensor& x, const Tensor& w, const Tensor* bias, const Te
   mnk(0, g, M, N, K);
   ConvPlan p = conv_plan(0, g);
   Buf* pr = pbuf_geo(g, M, N, K, cdiv(K, 16) * 16, 1, (bias ? 1u : 0u) | (relu ? 2u : 0u));
+  uint32_t gy, gz;
+  grid_yz(cdiv(M, p.bm), gy, gz);
   launch(p.kernel.c_str(), {bind(x), bind(w), bind(out), bind_buf(pr), bias ? bind(*bias) : bind_buf(dummy_buf())},
-         u(cdiv(N, p.bn)), u(cdiv(M, p.bm)), 1);
+         u(cdiv(N, p.bn)), gy, gz);
 }
 static void gemm_grad_input(const Tensor& gy, const Tensor& w, const Tensor& out, const Geo& g) {
   if (g.stride > 1) {  // one dense GEMM per stride phase instead of one GEMM that skips (s^2 - 1) / s^2 of its taps
@@ -89,7 +91,9 @@ static void gemm_grad_input(const Tensor& gy, const Tensor& w, const Tensor& out
         Buf* pr = pbuf_geo(g, M, N, K, cdiv(K, 16) * 16, 1);
         Buf* phb = uniform({u(py), u(px), u(ky0), u(kx0), u((py + g.pad - ky0) / s), u((px + g.pad - kx0) / s), u(hi), u(wi),
                             u(jy), u(jx), 0, 0});
-        launch(p.kernel.c_str(), {bind(gy), bind(w), bind(out), bind_buf(pr), bind_buf(phb)}, u(cdiv(N, p.bn)), u(cdiv(M, p.bm)), 1);
+        uint32_t ty, tz;
+        grid_yz(cdiv(M, p.bm), ty, tz);
+        launch(p.kernel.c_str(), {bind(gy), bind(w), bind(out), bind_buf(pr), bind_buf(phb)}, u(cdiv(N, p.bn)), ty, tz);
       }
     return;
   }
@@ -97,7 +101,9 @@ static void gemm_grad_input(const Tensor& gy, const Tensor& w, const Tensor& out
   mnk(1, g, M, N, K);
   ConvPlan p = conv_plan(1, g);
   Buf* pr = pbuf_geo(g, M, N, K, cdiv(K, 16) * 16, 1);
-  launch(p.kernel.c_str(), {bind(gy), bind(w), bind(out), bind_buf(pr)}, u(cdiv(N, p.bn)), u(cdiv(M, p.bm)), 1);
+  uint32_t ty, tz;
+  grid_yz(cdiv(M, p.bm), ty, tz);
+  launch(p.kernel.c_str(), {bind(gy), bind(w), bind(out), bind_buf(pr)}, u(cdiv(N, p.bn)), ty, tz);
 }
 static void gemm_grad_weight(const Tensor& x, const Tensor& gy, const Tensor& out, const Geo& g) {
   int64_t M, N, K;
@@ -110,7 +116,9 @@ static void gemm_grad_weight(const Tensor& x, const Tensor& gy, const Tensor& ou
   Tensor part = empty_dev({slices * M * N}, at::kFloat);
   Buf* pr = pbuf_geo(g, M, N, K, kslice, slices);
   launch(p.kernel.c_str(), {bind(gy), bind(x), bind(part), bind_buf(pr)}, u(cdiv(N, p.bn)), u(cdiv(M, p.bm)), u(slices));
-  launch("gemm_reduce", {bind(part), bind(out), bind_buf(pbuf_reduce(M, N, slices))}, u(cdiv(M * N, 256)));
+  uint32_t rx, ry;
+  grid(M * N, 256, rx, ry);
+  launch("gemm_reduce", {bind(part), bind(out), bind_buf(pbuf_reduce(M, N, slices))}, rx, ry);
 }
 
 static ConvPlan autotune(int kind, const Geo& g) {
@@ -214,6 +222,8 @@ static std::tuple<Tensor, Tensor, Tensor> convolution_backward_(const Tensor& gy
   Tensor gy = base0(gy_), x = base0(x_), w = base0(w_);
   int64_t n = x.size(0), ci = x.size(1), h = x.size(2), wd = x.size(3), co = w.size(0), ks = w.size(2);
   int64_t oh = gy.size(2), ow = gy.size(3);
+  // depthwise grad weight and the bias grad use one workgroup per (channel, tap) / channel
+  NEED((kind == "dense" || !mask[1] || ci * ks * ks <= kMaxGroups) && (!mask[2] || co <= kMaxGroups), "channel count");
   Tensor gx, gw;
   if (kind == "dense") {  // any stride: the grad-input loader skips taps off the stride grid
     Geo g = conv_geo(n, ci, co, h, wd, ks, stride[0], padding[0]);

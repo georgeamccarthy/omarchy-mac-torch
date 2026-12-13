@@ -135,6 +135,9 @@ def source(kind, bm, bn, tm, tn, a_kfast=False, b_nfast=False):
     """WGSL for one kernel. Thread (lid.x, lid.y) owns rows lid.y*tm.. and columns lid.x*tn.. of the workgroup tile."""
     nt = (bm // tm) * (bn // tn)
     fwd = kind in (0, 3)
+    # wg.z: the split-K slice (kind 2), slice or batch (kind 4). The other kinds have M = batch * pixels rows, which
+    # can need more than 65535 workgroups along y: their row tiles go over a 2-D (y, z) grid (conv_rows() in conv.cpp)
+    z_is_k = kind in (2, 4)
     body = {4: _MM, 5: _GINP, 1: _GIN, 2: _GW}.get(kind, _FWD)
     if kind == 3:  # eval plans: no bias (BN folding), the BN parameters are bound at 4..7 instead
         body = body.replace("  if ((p.hb & 1u) != 0u) { r += bias[nn]; }   // hb bit 0: bias, bit 1: ReLU (fused epilogue)\n", "")
@@ -187,10 +190,11 @@ var<workgroup> As: array<vec4<f32>, {BK * bm // 4}>;
 var<workgroup> Bs: array<vec4<f32>, {BK * bn // 4}>;
 {body}
 @compute @workgroup_size({bn // tn}, {bm // tm})
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(num_workgroups) nwg: vec3<u32>) {{
   let t = lid.y * {bn // tn}u + lid.x;
-  let m0 = wg.y * BM; let n0 = wg.x * BN;
-  let kbeg = {"select(wg.z, 0u, p.slices == 1u) * p.kslice" if kind == 4 else "wg.z * p.kslice"}; let kend = min(p.K, kbeg + p.kslice);
+  let m0 = {"wg.y" if z_is_k else "(wg.y + wg.z * nwg.y)"} * BM; let n0 = wg.x * BN;
+  let kbeg = {"select(wg.z, 0u, p.slices == 1u) * p.kslice" if kind == 4 else ("wg.z * p.kslice" if z_is_k else "0u")}; let kend = min(p.K, kbeg + p.kslice);
   {"bz = select(0u, wg.z, p.slices == 1u);" if kind == 4 else ""}
 {decl}
   for (var k0 = kbeg; k0 < kend; k0 += 16u) {{

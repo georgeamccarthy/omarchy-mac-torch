@@ -123,6 +123,14 @@ static void mm_into(const Tensor& a3, const Tensor& b3, const Tensor* bias, cons
   Tensor a = a3.dim() == 3 ? a3.select(0, 0) : a3, b = b3.dim() == 3 ? b3.select(0, 0) : b3;
   uint32_t bsa = batch > 1 ? u(a3.stride(0)) : 0u, bsb = batch > 1 ? u(b3.stride(0)) : 0u;
   int64_t M = a.size(0), K = a.size(1), N = b.size(1);
+  // rows go on the dispatch's y dimension (at most 65535 tiles of >= 16 rows): very tall products (a Linear over
+  // every pixel of a large batch) run as row blocks, each a contiguous slab of out
+  constexpr int64_t kRows = (int64_t)kMaxGroups * 16;
+  if (batch == 1 && M > kRows) {
+    for (int64_t r0 = 0; r0 < M; r0 += kRows)
+      mm_into(a.narrow(0, r0, std::min(kRows, M - r0)), b, bias, out, co + r0 * N, 1);
+    return;
+  }
   if (mm_coop(a, b, bias, out, co, batch, bsa, bsb)) return;
   const Tensor& bt = bias ? *bias : a;
   int tile = M <= 32 ? 2 : (N <= 32 ? 1 : (M >= 256 && N >= 256 ? 5 : 0));

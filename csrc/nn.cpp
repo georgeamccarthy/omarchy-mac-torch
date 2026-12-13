@@ -89,7 +89,7 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_(const Tensor& x_, IntArray
   int64_t D = 1;
   for (auto d : normalized) D *= d;
   int64_t R = D ? x.numel() / D : 0;
-  NEED(R > 0 && R <= 65535, "layer norm row count");
+  NEED(R > 0, "layer norm row count");
   std::vector<int64_t> stat_shape(x.sizes().begin(), x.sizes().end() - normalized.size());
   for (size_t i = 0; i < normalized.size(); i++) stat_shape.push_back(1);
   Tensor out = empty_dev(x.sizes(), at::kFloat), mean = empty_dev(stat_shape, at::kFloat), rstd = empty_dev(stat_shape, at::kFloat);
@@ -98,8 +98,10 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_(const Tensor& x_, IntArray
   Tensor g = defined(w) ? base0(*w) : x, bt = defined(b) ? base0(*b) : x;
   if (aff && !defined(w)) { g = empty_dev(normalized, at::kFloat); fill_dev(g, 1.f); }
   if (aff && !defined(b)) { bt = empty_dev(normalized, at::kFloat); fill_dev(bt, 0.f); }
+  uint32_t gx, gy;
+  grid(R, 1, gx, gy);
   launch("ln_fwd", {bind(x), bind(g), bind(bt), bind(out), bind(mean), bind(rstd),
-                    bind_buf(uniform({u(R), u(D), fbits((float)eps), aff ? 1u : 0u}))}, u(R));
+                    bind_buf(uniform({u(R), u(D), fbits((float)eps), aff ? 1u : 0u}))}, gx, gy);
   return {out, mean, rstd};
 }
 static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_(const Tensor& gy_, const Tensor& x_, IntArrayRef normalized,
@@ -113,7 +115,7 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_(const Tensor& gy_
   // over a single element the exact gradients are 0; the CPU returns rounding noise there, so let it answer
   NEED(D > 1, "layer norm over a single element");
   int64_t R = D ? x.numel() / D : 0;
-  NEED(R > 0 && R <= 65535, "layer norm row count");
+  NEED(R > 0, "layer norm row count");
   // the input gradient only depends on the weight (a missing weight is all ones); the bias gradient on gy alone
   bool aff = defined(w);
   Tensor g = aff ? base0(*w) : x;
@@ -121,7 +123,9 @@ static std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_(const Tensor& gy_
   Buf* ub = uniform({u(R), u(D), 0, aff ? 1u : 0u});
   if (mask[0]) {
     dx = empty_dev(x.sizes(), at::kFloat);
-    launch("ln_bwd_x", {bind(gy), bind(x), bind(g), bind(mean), bind(rstd), bind(dx), bind_buf(ub)}, u(R));
+    uint32_t gx, gy2;
+    grid(R, 1, gx, gy2);
+    launch("ln_bwd_x", {bind(gy), bind(x), bind(g), bind(mean), bind(rstd), bind(dx), bind_buf(ub)}, gx, gy2);
   }
   if ((aff && mask[1]) || (defined(b) && mask[2])) {  // column sums over all rows: products, then a parallel reduction
     dg = empty_dev(normalized, at::kFloat); db = empty_dev(normalized, at::kFloat);
